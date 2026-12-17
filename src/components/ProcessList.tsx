@@ -3,7 +3,37 @@ import { ApiError, listProcesses } from '../api';
 import type { ProcessInfo } from '../types';
 import { formatClock, formatKb } from '../lib/memory';
 
-type SortKey = 'pid' | 'name' | 'user' | 'rss_kb' | 'swap_kb' | 'threads';
+type SortKey = 'pid' | 'name' | 'user' | 'rss_kb' | 'swap_kb' | 'threads' | 'tree_rss_kb';
+
+/** One table row: a process, and where it sits in the tree when the tree is shown. */
+interface Row {
+  process: ProcessInfo;
+  depth: number;
+  hasChildren: boolean;
+  /** RSS of the process and every descendant listed; shared pages count once per process. */
+  treeRssKb: number;
+  /** Shown only as an ancestor of a filter match. */
+  context: boolean;
+}
+
+/** Whether the list is shown as a tree, remembered per browser. */
+const TREE_KEY = 'smapstrack.processTree';
+
+function loadTreeMode(): boolean {
+  try {
+    return localStorage.getItem(TREE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function saveTreeMode(on: boolean) {
+  try {
+    localStorage.setItem(TREE_KEY, on ? '1' : '0');
+  } catch {
+    /* storage unavailable — ignore */
+  }
+}
 
 /** Rendering thousands of rows makes typing in the filter sluggish; the filter narrows it down. */
 const ROW_LIMIT = 400;
@@ -41,6 +71,9 @@ export function ProcessList({ session, blocked, onSelect, onSessionLost }: Proce
   const [showKernel, setShowKernel] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>('rss_kb');
   const [sortDesc, setSortDesc] = useState(true);
+  const [tree, setTree] = useState(loadTreeMode);
+  /** PIDs whose children are hidden in the tree. */
+  const [collapsed, setCollapsed] = useState<ReadonlySet<number>>(() => new Set());
 
   /** Lists the processes again; a failed automatic refresh keeps the rows already shown. */
   const refresh = useCallback(
@@ -90,27 +123,111 @@ export function ProcessList({ session, blocked, onSelect, onSessionLost }: Proce
     };
   }, [autoRefreshMs, session, refresh]);
 
-  const visible = useMemo(() => {
+  const { visible, parents, subtree } = useMemo(() => {
     const needle = filter.trim().toLowerCase();
-    const rows = processes.filter((p) => {
-      if (!showKernel && p.kernel_thread) return false;
-      if (!needle) return true;
-      return (
-        String(p.pid) === needle ||
-        p.name.toLowerCase().includes(needle) ||
-        p.cmdline.toLowerCase().includes(needle) ||
-        (p.user ?? '').toLowerCase().includes(needle)
-      );
-    });
+    const matches = (p: ProcessInfo) =>
+      !needle ||
+      String(p.pid) === needle ||
+      p.name.toLowerCase().includes(needle) ||
+      p.cmdline.toLowerCase().includes(needle) ||
+      (p.user ?? '').toLowerCase().includes(needle);
+    const listed = processes.filter((p) => showKernel || !p.kernel_thread);
+
+    // Parent → children among the listed processes; a process whose parent is
+    // not listed (PID 1, kthreadd, or a hidden kernel thread's child) is a root.
+    const byPid = new Map(listed.map((p) => [p.pid, p]));
+    const children = new Map<number, ProcessInfo[]>();
+    const roots: ProcessInfo[] = [];
+    for (const p of listed) {
+      if (p.ppid !== p.pid && byPid.has(p.ppid)) {
+        const siblings = children.get(p.ppid);
+        if (siblings) siblings.push(p);
+        else children.set(p.ppid, [p]);
+      } else {
+        roots.push(p);
+      }
+    }
+
+    const treeRss = new Map<number, number>();
+    const sumTree = (p: ProcessInfo): number => {
+      const known = treeRss.get(p.pid);
+      if (known !== undefined) return known;
+      treeRss.set(p.pid, 0); // guards against a ppid cycle from a racy listing
+      let sum = p.rss_kb ?? 0;
+      for (const child of children.get(p.pid) ?? []) sum += sumTree(child);
+      treeRss.set(p.pid, sum);
+      return sum;
+    };
+    listed.forEach(sumTree);
+
     const dir = sortDesc ? -1 : 1;
-    rows.sort((a, b) => {
-      const av = a[sortKey] ?? (sortKey === 'user' ? '' : -1);
-      const bv = b[sortKey] ?? (sortKey === 'user' ? '' : -1);
+    const compare = (a: ProcessInfo, b: ProcessInfo) => {
+      const value = (p: ProcessInfo) =>
+        sortKey === 'tree_rss_kb' ? (treeRss.get(p.pid) ?? 0) : (p[sortKey] ?? (sortKey === 'user' ? '' : -1));
+      const av = value(a);
+      const bv = value(b);
       if (typeof av === 'string' || typeof bv === 'string') return String(av).localeCompare(String(bv)) * dir;
       return (av - bv) * dir || a.pid - b.pid;
+    };
+    const row = (process: ProcessInfo, depth: number, context: boolean): Row => ({
+      process,
+      depth,
+      hasChildren: children.has(process.pid),
+      treeRssKb: treeRss.get(process.pid) ?? 0,
+      context,
     });
-    return rows;
-  }, [processes, filter, showKernel, sortKey, sortDesc]);
+
+    if (!tree) {
+      const rows = listed.filter(matches).sort(compare);
+      return { visible: rows.map((p) => row(p, 0, false)), parents: children, subtree: false };
+    }
+
+    const rows: Row[] = [];
+    const seen = new Set<number>();
+    const walk = (list: ProcessInfo[], depth: number, keep: Set<number> | null) => {
+      for (const p of [...list].sort(compare)) {
+        if (seen.has(p.pid) || (keep && !keep.has(p.pid))) continue;
+        seen.add(p.pid);
+        rows.push(row(p, depth, keep !== null && !matches(p)));
+        if (keep || !collapsed.has(p.pid)) walk(children.get(p.pid) ?? [], depth + 1, keep);
+      }
+    };
+
+    // A PID shows that process at the top with everything it started below it.
+    const subtreeRoot = /^\d+$/.test(needle) ? byPid.get(Number(needle)) : undefined;
+    if (subtreeRoot) {
+      walk([subtreeRoot], 0, null);
+      return { visible: rows, parents: children, subtree: true };
+    }
+
+    // Other filters keep each match together with its ancestors, and open them.
+    let keep: Set<number> | null = null;
+    if (needle) {
+      keep = new Set();
+      for (const p of listed) {
+        if (!matches(p)) continue;
+        for (let q: ProcessInfo | undefined = p; q && !keep.has(q.pid); q = byPid.get(q.ppid)) keep.add(q.pid);
+      }
+    }
+    walk(roots, 0, keep);
+    return { visible: rows, parents: children, subtree: false };
+  }, [processes, filter, showKernel, sortKey, sortDesc, tree, collapsed]);
+
+  function toggleTree(on: boolean) {
+    setTree(on);
+    saveTreeMode(on);
+    if (!on && sortKey === 'tree_rss_kb') setSortKey('rss_kb');
+  }
+
+  function setCollapsedPid(pid: number, hide: boolean) {
+    setCollapsed((current) => {
+      if (current.has(pid) === hide) return current;
+      const next = new Set(current);
+      if (hide) next.add(pid);
+      else next.delete(pid);
+      return next;
+    });
+  }
 
   function sortBy(key: SortKey) {
     if (key === sortKey) {
@@ -118,14 +235,14 @@ export function ProcessList({ session, blocked, onSelect, onSessionLost }: Proce
     } else {
       setSortKey(key);
       // Sizes read best largest-first, names and ids from the top of the alphabet.
-      setSortDesc(key === 'rss_kb' || key === 'swap_kb' || key === 'threads');
+      setSortDesc(key === 'rss_kb' || key === 'swap_kb' || key === 'threads' || key === 'tree_rss_kb');
     }
   }
 
-  function header(key: SortKey, label: string, numeric = false) {
+  function header(key: SortKey, label: string, numeric = false, title?: string) {
     const active = key === sortKey;
     return (
-      <th className={numeric ? 'num' : undefined} aria-sort={active ? (sortDesc ? 'descending' : 'ascending') : 'none'}>
+      <th className={numeric ? 'num' : undefined} title={title} aria-sort={active ? (sortDesc ? 'descending' : 'ascending') : 'none'}>
         <button type="button" className="th-sort" onClick={() => sortBy(key)}>
           {label}
           <span className="th-sort__arrow" aria-hidden="true">
@@ -155,6 +272,10 @@ export function ProcessList({ session, blocked, onSelect, onSessionLost }: Proce
           <input type="checkbox" checked={showKernel} onChange={(e) => setShowKernel(e.target.checked)} />
           <span>Kernel threads</span>
         </label>
+        <label className="check">
+          <input type="checkbox" checked={tree} onChange={(e) => toggleTree(e.target.checked)} />
+          <span>Tree</span>
+        </label>
         <label className="inline-field">
           <span>Auto-refresh</span>
           <select value={autoRefreshMs} onChange={(e) => setAutoRefreshMs(Number(e.target.value))}>
@@ -175,12 +296,24 @@ export function ProcessList({ session, blocked, onSelect, onSessionLost }: Proce
 
       <p className="muted small">
         {fetchedAt !== null
-          ? `${visible.length} of ${processes.length} processes · listed at ${formatClock(fetchedAt)}`
+          ? `${visible.length} of ${processes.length} processes${tree ? ' shown' : ''} · listed at ${formatClock(fetchedAt)}`
           : pending
             ? 'Listing processes…'
             : ''}
         {fetchedAt !== null && (updating ? ' · updating…' : autoRefreshMs > 0 ? ` · updates every ${formatInterval(autoRefreshMs)}` : '')}
         {visible.length > ROW_LIMIT && ` · showing the first ${ROW_LIMIT}, filter to narrow down`}
+        {tree && fetchedAt !== null && (!filter.trim() || subtree) && (
+          <>
+            {' · '}
+            <button type="button" className="btn btn--link" onClick={() => setCollapsed(new Set())}>
+              Expand all
+            </button>
+            {' · '}
+            <button type="button" className="btn btn--link" onClick={() => setCollapsed(new Set(parents.keys()))}>
+              Collapse all
+            </button>
+          </>
+        )}
       </p>
 
       <div className="table-wrap table-wrap--full">
@@ -191,36 +324,81 @@ export function ProcessList({ session, blocked, onSelect, onSessionLost }: Proce
               {header('name', 'Name')}
               {header('user', 'User')}
               {header('rss_kb', 'RSS', true)}
+              {tree &&
+                header(
+                  'tree_rss_kb',
+                  'Tree RSS',
+                  true,
+                  'RSS of the process and all its descendants. Memory shared between them is counted once per process, so this is an upper bound.',
+                )}
               {header('swap_kb', 'Swap', true)}
               {header('threads', 'Threads', true)}
               <th>Command</th>
             </tr>
           </thead>
           <tbody>
-            {!isBlocked && visible.slice(0, ROW_LIMIT).map((p) => (
-              <tr
-                key={p.pid}
-                tabIndex={0}
-                onClick={() => onSelect(p)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    onSelect(p);
-                  }
-                }}
-                title="Track this process"
-              >
-                <td className="num mono">{p.pid}</td>
-                <td className="strong">{p.name}</td>
-                <td>{p.user ?? p.uid ?? '—'}</td>
-                <td className="num mono">{formatKb(p.rss_kb)}</td>
-                <td className="num mono">{p.swap_kb ? formatKb(p.swap_kb) : '—'}</td>
-                <td className="num mono">{p.threads}</td>
-                <td className="cmdline mono" title={p.cmdline}>
-                  {p.cmdline || <span className="muted">[{p.name}]</span>}
-                </td>
-              </tr>
-            ))}
+            {!isBlocked &&
+              visible.slice(0, ROW_LIMIT).map(({ process: p, depth, hasChildren, treeRssKb, context }) => {
+                const open = !collapsed.has(p.pid) || (filter.trim() !== '' && !subtree);
+                return (
+                  <tr
+                    key={p.pid}
+                    className={context ? 'is-context' : undefined}
+                    tabIndex={0}
+                    onClick={() => onSelect(p)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onSelect(p);
+                      } else if (tree && hasChildren && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
+                        e.preventDefault();
+                        setCollapsedPid(p.pid, e.key === 'ArrowLeft');
+                      }
+                    }}
+                    title="Track this process"
+                  >
+                    <td className="num mono">{p.pid}</td>
+                    <td className="strong">
+                      {tree ? (
+                        <span className="tree-name" style={{ paddingLeft: depth * 16 }}>
+                          {hasChildren ? (
+                            <button
+                              type="button"
+                              className="tree-toggle"
+                              aria-expanded={open}
+                              aria-label={`${open ? 'Collapse' : 'Expand'} ${p.name} (${p.pid})`}
+                              tabIndex={-1}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setCollapsedPid(p.pid, open);
+                              }}
+                            >
+                              {open ? '▾' : '▸'}
+                            </button>
+                          ) : (
+                            <span className="tree-toggle" aria-hidden="true" />
+                          )}
+                          {p.name}
+                        </span>
+                      ) : (
+                        p.name
+                      )}
+                    </td>
+                    <td>{p.user ?? p.uid ?? '—'}</td>
+                    <td className="num mono">{formatKb(p.rss_kb)}</td>
+                    {tree && (
+                      <td className="num mono">
+                        {hasChildren ? formatKb(treeRssKb) : <span className="muted">{formatKb(treeRssKb)}</span>}
+                      </td>
+                    )}
+                    <td className="num mono">{p.swap_kb ? formatKb(p.swap_kb) : '—'}</td>
+                    <td className="num mono">{p.threads}</td>
+                    <td className="cmdline mono" title={p.cmdline}>
+                      {p.cmdline || <span className="muted">[{p.name}]</span>}
+                    </td>
+                  </tr>
+                );
+              })}
           </tbody>
         </table>
       </div>
