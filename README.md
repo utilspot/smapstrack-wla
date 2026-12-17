@@ -3,8 +3,8 @@
 A TypeScript + React web UI, served by a libnetq WLA module, that tracks the
 memory of a process on a **remote Linux host over SSH**:
 
-1. enter the host's IP address, port, user and a password or private key —
-   or pick one of the **recent connections** (the last 10 that succeeded,
+1. enter the address as `user@host[:port]` (port 22 when omitted); a password
+   or private key is asked for only if the host requires one — or pick one of the **recent connections** (the last 10 that succeeded,
    kept in this browser's localStorage; passwords and keys are never stored);
 2. pick a process from the remote process list;
 3. watch its memory live — totals and **every component** (each shared

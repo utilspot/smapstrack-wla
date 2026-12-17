@@ -1069,6 +1069,36 @@ span[data-term]:focus-visible {
   text-align: right;
 }
 
+/* Process tree: indented names with a fold toggle; ancestors kept only for context are dimmed. */
+.tree-name {
+  display: inline-flex;
+  align-items: center;
+}
+
+.tree-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-right: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.tree-toggle:hover {
+  color: var(--text);
+}
+
+.table tbody tr.is-context td {
+  color: var(--muted);
+}
+
 .table--hover tbody tr {
   cursor: pointer;
 }
