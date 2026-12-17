@@ -1,6 +1,6 @@
 {
   "name": "smapstrack-wla",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Live per-component memory tracking of remote processes",
   "type": "module",
   "homepage": "https://github.com/utilspot/smapstrack-wla",
@@ -13,7 +13,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "clean": "node tools/clean.mjs",
-    "bitmake": "npx bitmake build",
+    "bitmake": "npx bitmake bundle:output",
     "server": "build/package/bin/smapstrack_server",
     "emulation": "node server/server.js",
     "start": "npm run build && npm run emulation"
@@ -23,7 +23,7 @@
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^6.1.1",
-    "bitmake": "^0.0.1-develop.17",
+    "bitmake": "^1.2.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "typescript": "^5.6.3",

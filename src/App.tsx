@@ -130,10 +130,8 @@ export function App() {
             blocked={
               <p className={connecting ? 'alert alert--info' : 'alert'}>
                 {connecting
-                  ? `Connecting to ${FIXED_ENDPOINT.user}@${FIXED_ENDPOINT.host}:${FIXED_ENDPOINT.port}…`
-                  : `Could not connect to ${FIXED_ENDPOINT.user}@${FIXED_ENDPOINT.host}:${FIXED_ENDPOINT.port}: ${
-                      connectError ?? notice
-                    }. Retrying every ${RECONNECT_MS / 1000} s.`}{' '}
+                  ? 'Connecting…'
+                  : `${connectError ?? notice}. Retrying every ${RECONNECT_MS / 1000} s.`}{' '}
                 {!connecting && (
                   <button type="button" className="btn btn--link" onClick={() => setRetryToken((t) => t + 1)}>
                     Retry now
