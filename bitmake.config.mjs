@@ -22,6 +22,7 @@ export default {
     destDir,
   },
   "bundle:openssl": {
+    depends: "bundle:zlib",
     sourceUrl: "https://github.com/openssl/openssl/releases/download/openssl-3.4.0/openssl-3.4.0.tar.gz",
     action: [
       {
@@ -52,6 +53,7 @@ export default {
     destDir,
   },
   "bundle:civetweb": {
+    depends: "bundle:zlib",
     sourceUrl: "https://github.com/civetweb/civetweb/archive/refs/tags/v1.16.tar.gz",
     action: "cmake",
     cacheVariables: {
@@ -83,6 +85,7 @@ export default {
     destDir,
   },
   "bundle:libssh2": {
+    depends: "bundle:openssl",
     sourceUrl: "https://github.com/libssh2/libssh2/releases/download/libssh2-1.11.1/libssh2-1.11.1.tar.gz",
     action: "cmake",
     cacheVariables: {
@@ -102,6 +105,7 @@ export default {
     destDir,
   },
   "bundle:libnetq": {
+    depends: [ "bundle:zlib", "bundle:openssl", "bundle:jansson", "bundle:civetweb" ],
     sourceUrl: "https://github.com/libnetq/libnetq/archive/refs/tags/v1.2.0.tar.gz",
     action: "cmake",
     cacheVariables: {
@@ -117,6 +121,7 @@ export default {
     destDir,
   },
   "bundle:output": {
+    depends: [ "bundle:libnetq", "bundle:libssh2" ],
     action: "cmake",
     cacheVariables: {
       CMAKE_MODULE_PATH: destDir + `${prefix}/share/libnetq/cmake`,
