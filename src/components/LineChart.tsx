@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { formatPercent } from '../lib/cpu';
 import { type Marker, formatClock, formatKb } from '../lib/memory';
 
 export interface ChartSeries {
@@ -16,6 +17,8 @@ interface LineChartProps {
   times: number[];
   series: ChartSeries[];
   height?: number;
+  /** What the values are: kB, or percent. */
+  unit?: 'kb' | 'percent';
   /** Accessible name of the chart. */
   label: string;
   /** Text markers; those inside the plotted time range are drawn. */
@@ -70,19 +73,20 @@ function placeMarkers(markers: { marker: Marker; x: number }[], plotRight: numbe
     });
 }
 
-/** Axis maximum and step in kB, round in the unit the ticks are printed in (KiB, MiB or GiB). */
-function niceScale(max: number): { top: number; step: number } {
+/** Axis maximum and step, round in the unit the ticks are printed in (percent, KiB, MiB or GiB). */
+function niceScale(max: number, percent: boolean): { top: number; step: number } {
+  if (percent) max = Math.max(max, 4);
   if (max <= 0) return { top: 1024, step: 256 };
-  const unit = max >= 2 * 1024 * 1024 ? 1024 * 1024 : max >= 2 * 1024 ? 1024 : 1;
+  const unit = percent ? 1 : max >= 2 * 1024 * 1024 ? 1024 * 1024 : max >= 2 * 1024 ? 1024 : 1;
   const raw = max / unit / 4;
   const pow = Math.pow(10, Math.floor(Math.log10(raw)));
   const step = [1, 2, 2.5, 5, 10].map((m) => m * pow).find((s) => s >= raw) ?? 10 * pow;
   return { top: Math.ceil(max / unit / step) * step * unit, step: step * unit };
 }
 
-/** Tick labels drop formatKb's padding zeros: "300 MiB", not "300.0 MiB". */
-function formatTick(kb: number): string {
-  return formatKb(kb).replace(/\.0+ /, ' ');
+/** Tick labels drop the padding zeros: "300 MiB", not "300.0 MiB". */
+function formatTick(text: string): string {
+  return text.replace(/\.0+(?=[ %])/, '');
 }
 
 /** Spreads end-of-line labels apart so they never overlap; keeps their order. */
@@ -102,7 +106,7 @@ function spreadLabels(ys: { key: string; y: number }[], min: number, max: number
   return new Map(sorted.map((s) => [s.key, s.y]));
 }
 
-export function LineChart({ times, series, height = 280, label, markers = [], onMarkerChange }: LineChartProps) {
+export function LineChart({ times, series, height = 280, unit = 'kb', label, markers = [], onMarkerChange }: LineChartProps) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const [width, setWidth] = useState(720);
@@ -128,6 +132,8 @@ export function LineChart({ times, series, height = 280, label, markers = [], on
     return () => observer.disconnect();
   }, []);
 
+  const format = unit === 'percent' ? formatPercent : formatKb;
+
   const n = times.length;
   const plotW = width - MARGIN.left - MARGIN.right;
   const t0 = times[0] ?? 0;
@@ -145,8 +151,8 @@ export function LineChart({ times, series, height = 280, label, markers = [], on
   const plotH = height - top0 - MARGIN.bottom;
 
   const { top, step } = useMemo(
-    () => niceScale(Math.max(0, ...series.flatMap((s) => s.values))),
-    [series],
+    () => niceScale(Math.max(0, ...series.flatMap((s) => s.values)), unit === 'percent'),
+    [series, unit],
   );
 
   const x = (i: number) => xAt(times[i]);
@@ -267,7 +273,7 @@ export function LineChart({ times, series, height = 280, label, markers = [], on
           <g key={v}>
             <line className="chart__grid" x1={MARGIN.left} x2={MARGIN.left + plotW} y1={y(v)} y2={y(v)} />
             <text className="chart__tick" x={MARGIN.left - 8} y={y(v)} dy="0.32em" textAnchor="end">
-              {formatTick(v)}
+              {formatTick(format(v))}
             </text>
           </g>
         ))}
@@ -392,7 +398,7 @@ export function LineChart({ times, series, height = 280, label, markers = [], on
           {series.map((s) => (
             <div key={s.key} className="chart__tooltip-row">
               <span className="chart__tooltip-key" style={{ background: s.color }} />
-              <strong>{formatKb(s.values[hover])}</strong>
+              <strong>{format(s.values[hover])}</strong>
               <span className="muted">{s.label}</span>
             </div>
           ))}

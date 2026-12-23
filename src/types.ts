@@ -46,6 +46,8 @@ export interface ProcessInfo {
   /** Absent for kernel threads. */
   rss_kb?: number;
   swap_kb?: number;
+  /** GPU memory, from the list's `gpu`; absent when none is known. Set by listProcesses. */
+  gpu_kb?: number;
   cmdline: string;
   kernel_thread: boolean;
 }
@@ -53,6 +55,14 @@ export interface ProcessInfo {
 export interface ProcessesResponse {
   time: number;
   processes: ProcessInfo[];
+  gpu?: {
+    /** Where the figures came from; empty when nothing reports GPU memory per process. */
+    sources: string[];
+    /** GPU memory of all processes of the host, where the driver tells. */
+    host_kb?: number;
+    /** Only those using the GPU. */
+    processes: { pid: number; vram_kb: number; system_kb: number }[];
+  };
 }
 
 export interface SampleRequest {
@@ -115,6 +125,52 @@ export interface SampleResponse {
   status: Record<string, number>;
   /** /proc/meminfo, kB. */
   meminfo: Record<string, number>;
+}
+
+export interface TreeRequest {
+  method: 'tree';
+  session: string;
+  pid: number;
+}
+
+/** One process of a tree; figures that cannot be read are absent. */
+export interface TreeProcess {
+  pid: number;
+  ppid: number;
+  name: string;
+  state?: string;
+  threads: number;
+  /** CPU time used since it started. */
+  cpu_ms?: number;
+  /** When it started, since boot. */
+  start_ms?: number;
+  rss_kb?: number;
+  swap_kb?: number;
+  pss_kb?: number;
+  private_kb?: number;
+  /** On the graphics card. */
+  gpu_vram_kb?: number;
+  /** Allocated by the GPU driver in system RAM; not part of RSS or PSS. */
+  gpu_system_kb?: number;
+  /** Graphics and media buffers (ION, dma-buf heaps) it allocated; not part of RSS, PSS or the GPU figures. */
+  buffers_kb?: number;
+  cmdline: string;
+}
+
+export interface TreeResponse {
+  pid: number;
+  time: number;
+  elapsed_ms: number;
+  /** Since boot, when the CPU times were read. */
+  uptime_ms?: number;
+  /** More descendants exist than were read. */
+  truncated: boolean;
+  /** Where GPU figures came from; empty when nothing reported any. */
+  gpu_sources: string[];
+  /** GPU memory of all processes of the host, where the driver tells. */
+  gpu_host_kb?: number;
+  /** The process itself first, parents before children. */
+  processes: TreeProcess[];
 }
 
 export interface DisconnectResponse {

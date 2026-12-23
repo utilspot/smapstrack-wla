@@ -1,15 +1,16 @@
 // Emulation server for the Smaps Tracker WLA UI.
 //
 // - Zero dependencies (Node built-ins only).
-// - POST /api answers the same four methods as module.c (connect, processes,
-//   sample, disconnect), but without SSH: "connect" accepts any credentials and
+// - POST /api answers the same methods as module.c (connect, processes,
+//   sample, tree, disconnect), but without SSH: "connect" accepts any credentials and
 //   every session reads the *local* machine's /proc, so the UI gets real data
 //   on a Linux dev box. Parsing follows module.c, so the JSON has the same shape.
 // - Also statically serves the built client from ../dist for convenience.
 
+import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import { readFile, readdir } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { hostname, release, machine, type } from 'node:os';
@@ -222,7 +223,15 @@ async function listProcesses() {
     }),
   );
   processes.sort((a, b) => a.pid - b.pid);
-  return { time: Date.now(), processes };
+  const usage = await allGpuUsage(processes.map((p) => p.pid), false);
+  const gpu = {
+    sources: usage.sources,
+    ...(usage.hostKb !== undefined ? { host_kb: usage.hostKb } : {}),
+    processes: [...usage.byPid]
+      .filter(([, sums]) => sums.v + sums.s > 0)
+      .map(([pid, sums]) => ({ pid, vram_kb: sums.v, system_kb: sums.s })),
+  };
+  return { time: Date.now(), processes, gpu };
 }
 
 async function sample(body) {
@@ -298,6 +307,213 @@ async function sample(body) {
   return out;
 }
 
+/** "1234 KiB", "5 MiB" or plain bytes → kB (module.c's parseSizeKb). */
+function parseSizeKb(value) {
+  const m = /^(\d+)\s*([KMG])?/.exec(value);
+  if (!m) return 0;
+  const n = Number(m[1]);
+  return m[2] === 'K' ? n : m[2] === 'M' ? n * 1024 : m[2] === 'G' ? n * 1024 * 1024 : Math.floor(n / 1024);
+}
+
+/** nvidia-smi's process list, or null where there is no NVIDIA driver. */
+function nvidiaProcesses() {
+  return new Promise((done) => {
+    execFile('nvidia-smi', ['-q', '-d', 'PIDS'], { timeout: 5000 }, (err, stdout) => done(err ? null : stdout));
+  });
+}
+
+/** A command string of module.c, so that its rules for the many GPU drivers exist once. */
+function moduleCommand(name) {
+  const source = readFileSync(resolve(__dirname, '..', 'module.c'), 'utf8');
+  const text = new RegExp(`${name}\\[\\] =\\n([^]*?)";\\n`).exec(source)?.[1];
+  if (!text) throw new Error(`module.c: ${name} not found`);
+  const code = `${text}"`.replace(/^\s*\/\*[^]*?\*\/\n/gm, '');
+  return [...code.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((m) => m[1].replace(/\\(.)/g, '$1')).join('');
+}
+const GPU_COMMAND = moduleCommand('kGpuCommand');
+const BUFFER_COMMAND = moduleCommand('kBufferCommand');
+
+/** GPU memory by PID from drivers without fdinfo accounting; see gpuLine in module.c. */
+async function gpuUsage(pids, withBuffers) {
+  const pageKb = Number(/^KernelPageSize:\s*(\d+)/m.exec((await readText('/proc/self/smaps')) ?? '')?.[1] ?? 4);
+  const files = pids.map((pid) => `${pid}/fdinfo/*`).join(' ');
+  return new Promise((done) => {
+    execFile('sh', ['-c', `cd /proc; f='${files}'; ${GPU_COMMAND}${withBuffers ? BUFFER_COMMAND : ''}`], { maxBuffer: 1 << 26 }, (_err, stdout) => {
+      const usage = { sources: new Set(), hostKb: undefined, buffers: false, byPid: new Map() };
+      const seen = new Set();
+      for (const line of stdout.split('\n')) {
+        const m = /^gpu:([^:]*):(all|\d+):(\d+)([BKp]):([svb])(?::(.*))?$/.exec(line);
+        if (!m) continue;
+        const [, source, owner, amount, unit, kind, id] = m;
+        const kb = unit === 'p' ? amount * pageKb : unit === 'B' ? Math.floor(amount / 1024) : Number(amount);
+        if (kind === 'b') usage.buffers = true;
+        else if (owner === 'all') usage.hostKb = (usage.hostKb ?? 0) + kb;
+        else usage.sources.add(source);
+        // Kernel drivers' own buffers are listed under PID 1.
+        if (owner === 'all' || (kind === 'b' && Number(owner) <= 1) || !pids.includes(Number(owner))) continue;
+        if (id !== undefined && seen.has(`${source}/${id}`)) continue;
+        if (id !== undefined) seen.add(`${source}/${id}`);
+        const sums = usage.byPid.get(Number(owner)) ?? { s: 0, v: 0, b: 0 };
+        sums[kind] += kb;
+        usage.byPid.set(Number(owner), sums);
+      }
+      done(usage);
+    });
+  });
+}
+
+/** GPU memory of `pids` from every source: DRM fdinfo, the drivers' own files and nvidia-smi. */
+async function allGpuUsage(pids, withBuffers) {
+  const { sources, hostKb, buffers, byPid } = await gpuUsage(pids, withBuffers);
+  const add = (pid, kind, kb) => {
+    const sums = byPid.get(pid) ?? { s: 0, v: 0, b: 0 };
+    sums[kind] += kb;
+    byPid.set(pid, sums);
+  };
+
+  const readable = new Set();
+  const seen = new Set();
+  let drm = false;
+  for (const pid of pids) {
+    const fds = await readdir(`/proc/${pid}/fdinfo`).catch(() => []);
+    if (fds.length > 0) readable.add(pid);
+    for (const fd of fds) {
+      const text = await readText(`/proc/${pid}/fdinfo/${fd}`);
+      if (!text?.includes('drm-')) continue;
+      const info = Object.fromEntries(text.split('\n').map(splitField).filter(Boolean));
+      const regions = new Map();
+      // Later counters win: resident over the older memory, over total.
+      for (const counter of ['total', 'memory', 'resident']) {
+        for (const [key, value] of Object.entries(info)) {
+          const prefix = `drm-${counter}-`;
+          if (key.startsWith(prefix)) regions.set(key.slice(prefix.length), parseSizeKb(value));
+        }
+      }
+      if (regions.size === 0) continue;
+      drm = true;
+      // Duplicated and inherited descriptors repeat their client's figures.
+      if (info['drm-client-id'] !== undefined) {
+        const client = `${info['drm-pdev'] ?? info['drm-driver'] ?? ''}/${info['drm-client-id']}`;
+        if (seen.has(client)) continue;
+        seen.add(client);
+      }
+      for (const [region, kb] of regions) add(pid, /^(vram|local)/.test(region) ? 'v' : 's', kb);
+    }
+  }
+
+  const nvidia = await nvidiaProcesses();
+  let current;
+  for (const line of (nvidia ?? '').split('\n')) {
+    const [key, value] = splitField(line) ?? [];
+    if (key?.trim() === 'Process ID') current = pids.find((pid) => pid === Number(value));
+    else if (key?.trim() === 'Used GPU Memory' && current) add(current, 'v', parseSizeKb(value));
+  }
+
+  return {
+    sources: [...(drm ? ['drm'] : []), ...sources, ...(nvidia !== null ? ['nvidia-smi'] : [])],
+    driverSources: sources.size,
+    nvidia: nvidia !== null,
+    hostKb,
+    buffers,
+    byPid,
+    readable,
+  };
+}
+
+/** Clock ticks per second, the unit of CPU time in /proc. */
+const TICKS = await new Promise((done) => {
+  execFile('getconf', ['CLK_TCK'], (err, stdout) => done((!err && Number(stdout)) || 100));
+});
+const ticksToMs = (ticks) => Math.floor((ticks * 1000) / TICKS);
+
+/** CPU time of `pids` (Map pid → {cpu_ms, start_ms}) and the uptime it was read at; see treeStatLine in module.c. */
+async function cpuTimes(pids) {
+  const uptime = await readText('/proc/uptime');
+  const byPid = new Map();
+  await Promise.all(
+    pids.map(async (pid) => {
+      const text = await readText(`/proc/${pid}/stat`);
+      // From field 4 on; the name before may hold anything.
+      const fields = text?.slice(text.lastIndexOf(')') + 4).trim().split(' ').map(Number);
+      if (fields?.length >= 19) byPid.set(pid, { cpu_ms: ticksToMs(fields[10] + fields[11]), start_ms: ticksToMs(fields[18]) });
+    }),
+  );
+  return { byPid, uptime: uptime ? { uptime_ms: Math.round(parseFloat(uptime) * 1000) } : {} };
+}
+
+const TREE_MAX = 2048;
+
+/** Memory of a process and all its descendants; see treeRespond in module.c. */
+async function tree(body) {
+  const root = body.pid;
+  if (!Number.isInteger(root) || root < 1) throw new HttpError(400, '"pid" must be a positive integer');
+  const started = Date.now();
+
+  const statuses = new Map();
+  const children = new Map();
+  await Promise.all(
+    (await readdir('/proc')).filter((d) => /^\d+$/.test(d)).map(async (dir) => {
+      const text = await readText(`/proc/${dir}/status`);
+      if (!text) return;
+      const status = Object.fromEntries(text.split('\n').map(splitField).filter(Boolean));
+      const ppid = Number(status.PPid);
+      statuses.set(Number(dir), status);
+      children.set(ppid, [...(children.get(ppid) ?? []), Number(dir)]);
+    }),
+  );
+  if (!statuses.has(root)) throw new HttpError(412, `Process ${root} is not running`);
+
+  const pids = [root];
+  for (let i = 0; i < pids.length; i++) pids.push(...(children.get(pids[i]) ?? []).sort((a, b) => a - b));
+  const truncated = pids.length > TREE_MAX;
+  pids.length = Math.min(pids.length, TREE_MAX);
+
+  const cpu = await cpuTimes(pids);
+  const gpu = await allGpuUsage(pids, true);
+  const rollup = existsSync('/proc/self/smaps_rollup') ? 'smaps_rollup' : 'smaps';
+  const processes = [];
+  for (const pid of pids) {
+    const status = statuses.get(pid);
+    const p = {
+      pid,
+      ppid: Number(status.PPid),
+      name: status.Name,
+      state: status.State,
+      threads: Number(status.Threads),
+      ...cpu.byPid.get(pid),
+      cmdline: ((await readText(`/proc/${pid}/cmdline`)) ?? '').replace(/[\0\n]/g, ' ').trimEnd(),
+    };
+    if (status.VmRSS !== undefined) {
+      p.rss_kb = parseCount(status.VmRSS);
+      p.swap_kb = parseCount(status.VmSwap ?? '0');
+    }
+    for (const line of ((await readText(`/proc/${pid}/${rollup}`)) ?? '').split('\n')) {
+      const [key, value] = splitField(line) ?? [];
+      if (key === 'Pss') p.pss_kb = (p.pss_kb ?? 0) + parseCount(value);
+      else if (key === 'Private_Clean' || key === 'Private_Dirty') p.private_kb = (p.private_kb ?? 0) + parseCount(value);
+    }
+
+    const usage = gpu.byPid.get(pid);
+    if (gpu.nvidia || gpu.driverSources > 0 || gpu.readable.has(pid)) {
+      p.gpu_vram_kb = usage?.v ?? 0;
+      p.gpu_system_kb = usage?.s ?? 0;
+    }
+    if (gpu.buffers) p.buffers_kb = usage?.b ?? 0;
+    processes.push(p);
+  }
+
+  return {
+    pid: root,
+    time: started,
+    elapsed_ms: Date.now() - started,
+    ...cpu.uptime,
+    truncated,
+    gpu_sources: gpu.sources,
+    ...(gpu.hostKb !== undefined ? { gpu_host_kb: gpu.hostKb } : {}),
+    processes,
+  };
+}
+
 async function api(body) {
   reapSessions();
   switch (body.method) {
@@ -309,6 +525,9 @@ async function api(body) {
     case 'sample':
       requireSession(body);
       return sample(body);
+    case 'tree':
+      requireSession(body);
+      return tree(body);
     case 'disconnect': {
       const closed = typeof body.session === 'string' && sessions.delete(body.session);
       return { closed };

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.13)
-project(smapstrack-wla VERSION 1.2.1 LANGUAGES C)
+project(smapstrack-wla VERSION 1.3.0 LANGUAGES C)
 
 include(GNUInstallDirs)
 
@@ -38,6 +38,8 @@ file(GLOB_RECURSE SMAPSTRACK_TSXFILES
 
 set(SMAPSTRACK_DISTFILES
   dist/index.html
+  dist/process.html
+  dist/tree.html
   dist/manifest.json
   )
 

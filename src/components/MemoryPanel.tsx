@@ -15,7 +15,9 @@ import {
   formatKb,
   privateKb,
 } from '../lib/memory';
+import { RECONNECT_MS } from '../lib/endpoint';
 import { exportRecordingHtml } from '../lib/report';
+import { sleep } from '../lib/sleep';
 import { LineChart, type ChartSeries } from './LineChart';
 import { JsonView } from './JsonView';
 
@@ -30,8 +32,8 @@ interface MemoryPanelProps {
   process: ProcessInfo;
   recordings: Recording[];
   onRecordingsChange: (update: (prev: Recording[]) => Recording[]) => void;
-  onBack: () => void;
-  onSessionLost: (message: string) => void;
+  /** Opens a new session, passed back as `session`; absent when that needs the user's credentials. */
+  reconnect?: () => Promise<void>;
 }
 
 /** Series for the process total (`component` null) or one component; both legends are explained. */
@@ -47,24 +49,13 @@ function chartSeries(samples: SampleResponse[], component: string | null): Chart
   }));
 }
 
-function sleep(ms: number, signal: { cancelled: boolean }) {
-  return new Promise<void>((resolve) => {
-    const id = window.setTimeout(resolve, ms);
-    if (signal.cancelled) {
-      window.clearTimeout(id);
-      resolve();
-    }
-  });
-}
-
 export function MemoryPanel({
   session,
   host,
   process,
   recordings,
   onRecordingsChange,
-  onBack,
-  onSessionLost,
+  reconnect,
 }: MemoryPanelProps) {
   const [tracking, setTracking] = useState(true);
   const [intervalMs, setIntervalMs] = useState(1000);
@@ -97,6 +88,18 @@ export function MemoryPanel({
   // Keep what was recorded when the panel goes away mid-recording.
   useEffect(() => () => commitActive(), []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Recordings live in this page only: ask before it is left, closed or reloaded.
+  const hasRecordings = active !== null || recordings.length > 0;
+  useEffect(() => {
+    if (!hasRecordings) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [hasRecordings]);
+
   useEffect(() => {
     if (!tracking) return;
     const signal = { cancelled: false };
@@ -122,8 +125,21 @@ export function MemoryPanel({
         } catch (err) {
           if (signal.cancelled) break;
           if (err instanceof ApiError && err.sessionLost) {
-            onSessionLost(err.message);
-            return;
+            if (!reconnect) {
+              // Stay on the page: what was collected can still be reviewed and downloaded.
+              commitActive();
+              setTracking(false);
+              setError(`The SSH session ended: ${err.message}. To track further, reopen the process from the list.`);
+              return;
+            }
+            setError(`The SSH session ended: ${err.message}. Reconnecting…`);
+            try {
+              await reconnect();
+              return; // the new `session` restarts this loop
+            } catch {
+              await sleep(RECONNECT_MS, signal);
+              continue;
+            }
           }
           setError(err instanceof Error ? err.message : String(err));
           // The process is gone or unreadable: nothing more will come of polling.
@@ -272,9 +288,6 @@ export function MemoryPanel({
     <>
       <section className="card">
         <div className="toolbar">
-          <button type="button" className="btn btn--ghost" onClick={onBack}>
-            ← Processes
-          </button>
           <div className="toolbar__title">
             <h2 className="card__title">
               {process.name} <span className="muted">PID {process.pid}</span>

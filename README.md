@@ -6,7 +6,8 @@ memory of a process on a **remote Linux host over SSH**:
 1. enter the address as `user@host[:port]` (port 22 when omitted); a password
    or private key is asked for only if the host requires one — or pick one of the **recent connections** (the last 10 that succeeded,
    kept in this browser's localStorage; passwords and keys are never stored);
-2. pick a process from the remote process list;
+2. pick a process from the remote process list; it opens on a page of
+   its own, or in a new tab, like any link;
 3. watch its memory live — totals and **every component** (each shared
    library, file mapping, `[heap]`, `[stack]`, named and plain anonymous
    memory, shared memory) summed from `/proc/<pid>/smaps`, next to
@@ -28,7 +29,9 @@ smapstrack-wla/
 ├── src/            client source (TypeScript + React)
 ├── public/         static assets copied verbatim into dist/ (favicon.svg, logo_wla.svg)
 ├── docs/           README assets (screenshot.png)
-├── index.html      Vite entry HTML
+├── index.html      Vite entry HTML: connect form and process list
+├── process.html    Vite entry HTML: tracking and recording one process
+├── tree.html       Vite entry HTML: a process with all its children
 ├── dist/           BUILD OUTPUT — client files + manifest.json (see below)
 ├── server/         emulation server (plain JS, Node built-ins only)
 │   └── server.js
@@ -70,7 +73,12 @@ host that resolves to an IPv4 address and any credentials, and every session rea
 | file            | source                                  |
 | --------------- | --------------------------------------- |
 | `index.html`    | `index.html` (processed by Vite)        |
-| `app.js`        | bundled `src/**` + React                |
+| `process.html`  | `process.html` (processed by Vite)      |
+| `app.js`        | bundled `src/main.tsx` (process list)   |
+| `process.js`    | bundled `src/process.tsx` (one process) |
+| `tree.html`     | `tree.html` (processed by Vite)         |
+| `tree.js`       | bundled `src/tree.tsx` (process tree)   |
+| `app-*.js`      | code the pages share, React included    |
 | `app.css`       | bundled `src/styles.css`                |
 | `favicon.svg`   | `public/favicon.svg` (copied verbatim)  |
 | `logo_wla.svg`  | `public/logo_wla.svg` (copied verbatim) |
@@ -144,7 +152,8 @@ A single endpoint, `POST <base-url>api`; the body's `method` picks the
 operation. Shapes are in `src/types.ts`; sizes are kB, as the kernel prints
 them. Errors are `{ "error": "..." }` with an HTTP status: `404` when the
 session is gone (idle for 15 minutes, transport failure, server restart —
-the client returns to the connect form), `412` when the remote command
+the process list returns to the connect form, a process page stops
+tracking and keeps its data), `412` when the remote command
 failed (process exited, permission denied), `401` for failed authentication,
 `502` when the host could not be reached.
 
@@ -175,7 +184,9 @@ lookup blocks and is not covered by the connect timeout. At most 16 sessions are
 
 `{ "method": "processes", "session": "…" }` → `{ "time", "processes": [...] }`,
 each with `pid`, `ppid`, `name`, `state`, `uid`, `user`, `threads`,
-`rss_kb`, `swap_kb`, `cmdline` and `kernel_thread`.
+`rss_kb`, `swap_kb`, `cmdline` and `kernel_thread`. Next to them,
+`"gpu": { "sources": ["mali"], "host_kb": 120964, "processes": [{ "pid", "vram_kb", "system_kb" }] }`
+lists the processes holding GPU memory (sources as in `tree` below).
 
 ### `sample`
 
@@ -200,6 +211,32 @@ each with `pid`, `ppid`, `name`, `state`, `uid`, `user`, `threads`,
 `kind` is one of `heap`, `stack`, `anon`, `library`, `file`, `shmem`,
 `kernel`, `other`.
 
+### `tree`
+
+`{ "method": "tree", "session": "…", "pid": 1234 }` reads the process and all
+its descendants (at most 2048), the process itself first:
+
+```jsonc
+{
+  "pid": 1234, "time": 1761140000000, "elapsed_ms": 120, "truncated": false,
+  "uptime_ms": 9802550,
+  "gpu_sources": ["drm"],            // drm, nvidia-smi, mali, kgsl, …; empty: no GPU figures
+  "gpu_host_kb": 120964,             // whole GPU, where the driver tells
+  "processes": [
+    { "pid": 1234, "ppid": 1, "name": "app", "state": "S (sleeping)", "threads": 4,
+      "cpu_ms": 81240, "start_ms": 15300,
+      "rss_kb": 20480, "swap_kb": 0, "pss_kb": 9000, "private_kb": 7000,
+      "gpu_vram_kb": 65536, "gpu_system_kb": 2048,
+      "buffers_kb": 8100, "cmdline": "app --run" }
+  ]
+}
+```
+
+`pss_kb`/`private_kb` and the `gpu_*` figures are absent for a process whose
+files the SSH user may not read, `buffers_kb` where none are listed. `cpu_ms`
+is a running total: CPU use is its growth between two responses over that of
+`uptime_ms`.
+
 ### `disconnect`
 
 `{ "method": "disconnect", "session": "…" }` → `{ "closed": true }`.
@@ -211,7 +248,67 @@ Swap shows what it means and which `/proc` field it comes from. The texts
 live in one place, `src/lib/glossary.ts`; the HTML report embeds the same
 table, so its chart tooltips match the app's.
 
+## Process tree: CPU, system and GPU memory
+
+The process list has a sortable **GPU** column, and **GPU only** hides the
+processes without GPU memory (in the tree, all but their ancestors). The box is
+disabled where the target reports no GPU memory per process.
+
+The **Process tree** tab opens `tree.html?pid=<pid>`: the chosen process and
+everything it started, with CPU use, system memory, GPU memory and the memory
+total per process, summed, and charted over time.
+
+- **CPU** is the average since the previous sample, so it appears with the
+  second one. As in `top`, 100% is one core busy. Processes that started and
+  ended between two samples are not seen.
+- **System** is PSS (`smaps_rollup`, or `smaps` before Linux 4.14), so pages
+  the processes share are counted once in the sum. RSS stands in for a process
+  whose PSS is not readable. Swap is shown but not part of the total.
+- **GPU** is what the driver accounts to the process. Whatever the target has is
+  found by itself; nothing is configured:
+
+  | driver | read from | needs root |
+  | --- | --- | --- |
+  | DRM drivers with fdinfo accounting: amdgpu, i915, xe, msm, panfrost, … on recent kernels | `/proc/<pid>/fdinfo` | for other users' processes |
+  | NVIDIA | `nvidia-smi` | no |
+  | ARM Mali, vendor driver (Midgard to Valhall) | `debugfs/mali*/gpu_memory`, or `kprcs/` in sysfs | debugfs only |
+  | Mali-400/450, vendor driver | `debugfs/mali/gpu_memory` | yes |
+  | Qualcomm Adreno, KGSL | `/sys/class/kgsl/kgsl/proc/` | no |
+  | NVIDIA Tegra/Jetson | `debugfs/nvmap/*/clients` | yes |
+  | Vivante, galcore (i.MX and others) | `debugfs/gc/vidmem` | yes |
+  | PowerVR, vendor driver with process statistics built in | `debugfs/pvr/pid/` | yes |
+
+  (debugfs is `/sys/kernel/debug`, which has to be mounted.) Each is one rule in
+  `kGpuCommand` in `module.c`; another driver takes another rule. The figure is
+  split into VRAM and memory the driver keeps in system RAM, which is not in
+  PSS. Memory shared by several GPU clients (say, an app and the compositor)
+  may count for each; a DRM descriptor inherited by a child counts once, for
+  the parent.
+- **Buffers** are graphics and media buffers, window surfaces for example, from
+  ION (`debugfs/ion`, by the process that allocated them) or from dma-buf heaps
+  (by the first process of the tree holding one, Linux 5.14 and later). The
+  total includes them; those of kernel drivers are left out.
+- Where the driver has no accounting per process (virtual GPUs, very old vendor
+  drivers, legacy DRM kernels) the page says "Not reported", not 0.
+- Processes that detached (double-forked daemons) have a new parent and are
+  no longer part of the tree.
+
 ## Tracking and recording
+
+Choosing a process opens its page, `process.html?pid=<pid>`, in the same tab.
+**Process list** in the header leads back, and tabs above the content switch
+between **Process** and **Process tree**. Rows of the list are links, so the browser's own right-click menu,
+middle click or Ctrl/Cmd-click opens a process in a new tab, to keep the list
+open or track several side by side.
+
+The pages share one SSH session, handed over in `sessionStorage` rather than
+the URL, so it also survives a reload. A new tab gets it from the page it was
+opened from (a `BroadcastChannel`, same origin only), which therefore has to be
+open still. **Disconnect** in the list ends tracking in every tab opened from
+it. A process page whose session ends keeps its samples and recordings for
+review and download; with a [fixed endpoint](#fixed-endpoint) it reconnects and
+carries on. The page cannot be bookmarked: without the list's session it only
+links back to it.
 
 **Start tracking** polls `sample` at the chosen interval (0.5–30 s), waiting
 for each answer before scheduling the next; the live chart keeps the last 900
@@ -247,4 +344,6 @@ belong to it and are kept in every export: the HTML report draws them and
 lists them under the summary, the CSV has them as `[marker]` rows with the
 text in a `note` column, and the JSON as a `markers` array.
 
-Recordings live in the browser tab only; download them before closing it.
+Recordings live in the process page only; download them before going back to
+the list or closing the tab (the browser asks for confirmation while there are
+any).

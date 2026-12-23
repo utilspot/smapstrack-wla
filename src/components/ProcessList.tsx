@@ -2,8 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { ApiError, listProcesses } from '../api';
 import type { ProcessInfo } from '../types';
 import { formatClock, formatKb } from '../lib/memory';
+import { ProcessLink, useProcessLinks } from './ProcessLink';
 
-type SortKey = 'pid' | 'name' | 'user' | 'rss_kb' | 'swap_kb' | 'threads' | 'tree_rss_kb';
+type SortKey = 'pid' | 'name' | 'user' | 'rss_kb' | 'swap_kb' | 'gpu_kb' | 'threads' | 'tree_rss_kb';
 
 /** One table row: a process, and where it sits in the tree when the tree is shown. */
 interface Row {
@@ -16,20 +17,21 @@ interface Row {
   context: boolean;
 }
 
-/** Whether the list is shown as a tree, remembered per browser. */
+/** Whether the list is shown as a tree, and only with GPU users; remembered per browser. */
 const TREE_KEY = 'smapstrack.processTree';
+const GPU_ONLY_KEY = 'smapstrack.gpuOnly';
 
-function loadTreeMode(): boolean {
+function loadFlag(key: string): boolean {
   try {
-    return localStorage.getItem(TREE_KEY) === '1';
+    return localStorage.getItem(key) === '1';
   } catch {
     return false;
   }
 }
 
-function saveTreeMode(on: boolean) {
+function saveFlag(key: string, on: boolean) {
   try {
-    localStorage.setItem(TREE_KEY, on ? '1' : '0');
+    localStorage.setItem(key, on ? '1' : '0');
   } catch {
     /* storage unavailable — ignore */
   }
@@ -51,11 +53,10 @@ interface ProcessListProps {
   session: string | null;
   /** Shown in place of the rows while blocked, e.g. why there is no session. */
   blocked?: ReactNode;
-  onSelect: (process: ProcessInfo) => void;
   onSessionLost: (message: string) => void;
 }
 
-export function ProcessList({ session, blocked, onSelect, onSessionLost }: ProcessListProps) {
+export function ProcessList({ session, blocked, onSessionLost }: ProcessListProps) {
   const [processes, setProcesses] = useState<ProcessInfo[]>([]);
   const [fetchedAt, setFetchedAt] = useState<number | null>(null);
   /** A Refresh click (or the first load) in flight: the button shows it. */
@@ -71,9 +72,15 @@ export function ProcessList({ session, blocked, onSelect, onSessionLost }: Proce
   const [showKernel, setShowKernel] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>('rss_kb');
   const [sortDesc, setSortDesc] = useState(true);
-  const [tree, setTree] = useState(loadTreeMode);
+  const [tree, setTree] = useState(() => loadFlag(TREE_KEY));
+  const [gpuOnlyChosen, setGpuOnlyChosen] = useState(() => loadFlag(GPU_ONLY_KEY));
+  /** Whether the target tells GPU memory per process at all. */
+  const [gpuReported, setGpuReported] = useState(false);
+  const gpuOnly = gpuOnlyChosen && gpuReported;
   /** PIDs whose children are hidden in the tree. */
   const [collapsed, setCollapsed] = useState<ReadonlySet<number>>(() => new Set());
+
+  useProcessLinks(processes);
 
   /** Lists the processes again; a failed automatic refresh keeps the rows already shown. */
   const refresh = useCallback(
@@ -84,6 +91,7 @@ export function ProcessList({ session, blocked, onSelect, onSessionLost }: Proce
       try {
         const response = await listProcesses(session);
         setProcesses(response.processes);
+        setGpuReported((response.gpu?.sources.length ?? 0) > 0);
         setFetchedAt(response.time);
         setError(null);
       } catch (err) {
@@ -104,9 +112,9 @@ export function ProcessList({ session, blocked, onSelect, onSessionLost }: Proce
     void refresh(false);
   }, [refresh]);
 
-  // Keeps the list current until a process is chosen, which unmounts this
-  // panel and so ends the loop. Each wait starts once the previous listing
-  // is done, and a hidden tab skips its turn.
+  // Keeps the list current. Each wait starts once the previous listing is
+  // done, and a hidden tab (such as behind a process's own tab) skips
+  // its turn.
   useEffect(() => {
     if (autoRefreshMs === 0 || session === null) return;
     let cancelled = false;
@@ -125,12 +133,14 @@ export function ProcessList({ session, blocked, onSelect, onSessionLost }: Proce
 
   const { visible, parents, subtree } = useMemo(() => {
     const needle = filter.trim().toLowerCase();
-    const matches = (p: ProcessInfo) =>
+    const usesGpu = (p: ProcessInfo) => !gpuOnly || (p.gpu_kb ?? 0) > 0;
+    const matchesText = (p: ProcessInfo) =>
       !needle ||
       String(p.pid) === needle ||
       p.name.toLowerCase().includes(needle) ||
       p.cmdline.toLowerCase().includes(needle) ||
       (p.user ?? '').toLowerCase().includes(needle);
+    const matches = (p: ProcessInfo) => usesGpu(p) && matchesText(p);
     const listed = processes.filter((p) => showKernel || !p.kernel_thread);
 
     // Parent → children among the listed processes; a process whose parent is
@@ -182,27 +192,43 @@ export function ProcessList({ session, blocked, onSelect, onSessionLost }: Proce
       return { visible: rows.map((p) => row(p, 0, false)), parents: children, subtree: false };
     }
 
+    // A PID shows that process at the top with everything it started below it.
+    const subtreeRoot = /^\d+$/.test(needle) ? byPid.get(Number(needle)) : undefined;
     const rows: Row[] = [];
     const seen = new Set<number>();
     const walk = (list: ProcessInfo[], depth: number, keep: Set<number> | null) => {
       for (const p of [...list].sort(compare)) {
         if (seen.has(p.pid) || (keep && !keep.has(p.pid))) continue;
         seen.add(p.pid);
-        rows.push(row(p, depth, keep !== null && !matches(p)));
+        rows.push(row(p, depth, keep !== null && !(subtreeRoot ? usesGpu(p) : matches(p))));
         if (keep || !collapsed.has(p.pid)) walk(children.get(p.pid) ?? [], depth + 1, keep);
       }
     };
 
-    // A PID shows that process at the top with everything it started below it.
-    const subtreeRoot = /^\d+$/.test(needle) ? byPid.get(Number(needle)) : undefined;
     if (subtreeRoot) {
-      walk([subtreeRoot], 0, null);
+      let users: Set<number> | null = null;
+      if (gpuOnly) {
+        // The GPU users below it, each with the processes in between.
+        users = new Set();
+        for (const p of listed) {
+          if (!usesGpu(p)) continue;
+          const path: number[] = [];
+          for (let q: ProcessInfo | undefined = p; q && !path.includes(q.pid); q = byPid.get(q.ppid)) {
+            path.push(q.pid);
+            if (q === subtreeRoot) {
+              for (const pid of path) users.add(pid);
+              break;
+            }
+          }
+        }
+      }
+      walk([subtreeRoot], 0, users);
       return { visible: rows, parents: children, subtree: true };
     }
 
     // Other filters keep each match together with its ancestors, and open them.
     let keep: Set<number> | null = null;
-    if (needle) {
+    if (needle || gpuOnly) {
       keep = new Set();
       for (const p of listed) {
         if (!matches(p)) continue;
@@ -211,11 +237,11 @@ export function ProcessList({ session, blocked, onSelect, onSessionLost }: Proce
     }
     walk(roots, 0, keep);
     return { visible: rows, parents: children, subtree: false };
-  }, [processes, filter, showKernel, sortKey, sortDesc, tree, collapsed]);
+  }, [processes, filter, showKernel, gpuOnly, sortKey, sortDesc, tree, collapsed]);
 
   function toggleTree(on: boolean) {
     setTree(on);
-    saveTreeMode(on);
+    saveFlag(TREE_KEY, on);
     if (!on && sortKey === 'tree_rss_kb') setSortKey('rss_kb');
   }
 
@@ -235,7 +261,7 @@ export function ProcessList({ session, blocked, onSelect, onSessionLost }: Proce
     } else {
       setSortKey(key);
       // Sizes read best largest-first, names and ids from the top of the alphabet.
-      setSortDesc(key === 'rss_kb' || key === 'swap_kb' || key === 'threads' || key === 'tree_rss_kb');
+      setSortDesc(key === 'rss_kb' || key === 'swap_kb' || key === 'gpu_kb' || key === 'threads' || key === 'tree_rss_kb');
     }
   }
 
@@ -276,6 +302,25 @@ export function ProcessList({ session, blocked, onSelect, onSessionLost }: Proce
           <input type="checkbox" checked={tree} onChange={(e) => toggleTree(e.target.checked)} />
           <span>Tree</span>
         </label>
+        <label
+          className="check"
+          title={
+            gpuReported || fetchedAt === null
+              ? 'Show only processes that hold GPU memory'
+              : 'This target reports no GPU memory per process (it may need root)'
+          }
+        >
+          <input
+            type="checkbox"
+            checked={gpuOnly}
+            disabled={!gpuReported}
+            onChange={(e) => {
+              setGpuOnlyChosen(e.target.checked);
+              saveFlag(GPU_ONLY_KEY, e.target.checked);
+            }}
+          />
+          <span>GPU only</span>
+        </label>
         <label className="inline-field">
           <span>Auto-refresh</span>
           <select value={autoRefreshMs} onChange={(e) => setAutoRefreshMs(Number(e.target.value))}>
@@ -302,7 +347,7 @@ export function ProcessList({ session, blocked, onSelect, onSessionLost }: Proce
             : ''}
         {fetchedAt !== null && (updating ? ' · updating…' : autoRefreshMs > 0 ? ` · updates every ${formatInterval(autoRefreshMs)}` : '')}
         {visible.length > ROW_LIMIT && ` · showing the first ${ROW_LIMIT}, filter to narrow down`}
-        {tree && fetchedAt !== null && (!filter.trim() || subtree) && (
+        {tree && fetchedAt !== null && !gpuOnly && (!filter.trim() || subtree) && (
           <>
             {' · '}
             <button type="button" className="btn btn--link" onClick={() => setCollapsed(new Set())}>
@@ -332,6 +377,7 @@ export function ProcessList({ session, blocked, onSelect, onSessionLost }: Proce
                   'RSS of the process and all its descendants. Memory shared between them is counted once per process, so this is an upper bound.',
                 )}
               {header('swap_kb', 'Swap', true)}
+              {header('gpu_kb', 'GPU', true, 'Memory the GPU driver holds for the process; not part of RSS.')}
               {header('threads', 'Threads', true)}
               <th>Command</th>
             </tr>
@@ -339,23 +385,17 @@ export function ProcessList({ session, blocked, onSelect, onSessionLost }: Proce
           <tbody>
             {!isBlocked &&
               visible.slice(0, ROW_LIMIT).map(({ process: p, depth, hasChildren, treeRssKb, context }) => {
-                const open = !collapsed.has(p.pid) || (filter.trim() !== '' && !subtree);
+                const open = !collapsed.has(p.pid) || gpuOnly || (filter.trim() !== '' && !subtree);
                 return (
                   <tr
                     key={p.pid}
                     className={context ? 'is-context' : undefined}
-                    tabIndex={0}
-                    onClick={() => onSelect(p)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        onSelect(p);
-                      } else if (tree && hasChildren && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
+                      if (tree && hasChildren && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
                         e.preventDefault();
                         setCollapsedPid(p.pid, e.key === 'ArrowLeft');
                       }
                     }}
-                    title="Track this process"
                   >
                     <td className="num mono">{p.pid}</td>
                     <td className="strong">
@@ -378,10 +418,10 @@ export function ProcessList({ session, blocked, onSelect, onSessionLost }: Proce
                           ) : (
                             <span className="tree-toggle" aria-hidden="true" />
                           )}
-                          {p.name}
+                          <ProcessLink process={p} />
                         </span>
                       ) : (
-                        p.name
+                        <ProcessLink process={p} />
                       )}
                     </td>
                     <td>{p.user ?? p.uid ?? '—'}</td>
@@ -392,8 +432,9 @@ export function ProcessList({ session, blocked, onSelect, onSessionLost }: Proce
                       </td>
                     )}
                     <td className="num mono">{p.swap_kb ? formatKb(p.swap_kb) : '—'}</td>
+                    <td className="num mono">{p.gpu_kb ? formatKb(p.gpu_kb) : '—'}</td>
                     <td className="num mono">{p.threads}</td>
-                    <td className="cmdline mono" title={p.cmdline}>
+                    <td className="cmdline mono">
                       {p.cmdline || <span className="muted">[{p.name}]</span>}
                     </td>
                   </tr>

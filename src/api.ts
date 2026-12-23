@@ -4,6 +4,7 @@ import type {
   DisconnectResponse,
   ProcessesResponse,
   SampleResponse,
+  TreeResponse,
 } from './types';
 
 /** Same-origin by default; override with VITE_API_BASE for split dev servers. */
@@ -79,12 +80,18 @@ export function connect(req: Omit<ConnectRequest, 'method'>): Promise<ConnectRes
   return postJSON<ConnectResponse>({ method: 'connect', ...req });
 }
 
-export function listProcesses(session: string): Promise<ProcessesResponse> {
-  return postJSON<ProcessesResponse>({ method: 'processes', session });
+export async function listProcesses(session: string): Promise<ProcessesResponse> {
+  const response = await postJSON<ProcessesResponse>({ method: 'processes', session });
+  const gpu = new Map(response.gpu?.processes.map((p) => [p.pid, p.vram_kb + p.system_kb]));
+  return { ...response, processes: response.processes.map((p) => ({ ...p, gpu_kb: gpu.get(p.pid) })) };
 }
 
 export function sample(session: string, pid: number): Promise<SampleResponse> {
   return postJSON<SampleResponse>({ method: 'sample', session, pid });
+}
+
+export function processTree(session: string, pid: number): Promise<TreeResponse> {
+  return postJSON<TreeResponse>({ method: 'tree', session, pid });
 }
 
 export function disconnect(session: string): Promise<DisconnectResponse> {
