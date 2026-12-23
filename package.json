@@ -1,6 +1,6 @@
 {
   "name": "smapstrack-wla",
-  "version": "1.3.0",
+  "version": "1.3.0-develop.1",
   "description": "Live per-component memory tracking of remote processes",
   "type": "module",
   "homepage": "https://github.com/utilspot/smapstrack-wla",
