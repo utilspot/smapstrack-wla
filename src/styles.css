@@ -223,6 +223,41 @@ code,
   background: var(--toolbar-hover);
 }
 
+/* Tabs on the pages about one process; the current one is underlined. */
+.page-tabs {
+  display: flex;
+  margin-bottom: 12px;
+  overflow-x: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.page-tab {
+  appearance: none;
+  min-height: 34px;
+  padding: 2px 12px 0;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.page-tab:hover,
+.page-tab:focus-visible {
+  color: var(--text);
+  background: var(--toolbar-hover);
+}
+
+.page-tab[aria-current='page'] {
+  border-bottom-color: var(--accent);
+  color: var(--text);
+  cursor: default;
+}
+
 /* Icon + app name, linking to the app's own main page. */
 .brand {
   display: flex;
@@ -1022,10 +1057,10 @@ span[data-term]:focus-visible {
 
 /*
  * Below these widths the other columns alone no longer fit: scroll sideways,
- * at the cost of the sticky header. The process list needs ~660px; the
+ * at the cost of the sticky header. The process list needs ~740px; the
  * components table (--wide), with every smaps column, ~930px.
  */
-@media (max-width: 760px) {
+@media (max-width: 840px) {
   .table-wrap--full {
     overflow-x: auto;
   }
@@ -1045,7 +1080,7 @@ span[data-term]:focus-visible {
 .table th {
   position: sticky;
   top: 0;
-  z-index: 1;
+  z-index: 2;
   background: var(--surface-2);
   text-align: left;
   font-size: 11px;
@@ -1075,7 +1110,34 @@ span[data-term]:focus-visible {
   align-items: center;
 }
 
+/* A link in one cell whose hit area is its whole row; controls in the row go above it. */
+.table tr:has(.row-link) {
+  position: relative;
+}
+
+.row-link {
+  color: inherit;
+  text-decoration: none;
+}
+
+.row-link::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+
+.row-link:focus-visible {
+  outline: none;
+}
+
+.row-link:focus-visible::after {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
 .tree-toggle {
+  position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1231,6 +1293,12 @@ span[data-term]:focus-visible {
 .panel-list__actions {
   display: flex;
   gap: 4px;
+}
+
+/* Sum row on top of a process tree. */
+.tree-total td {
+  background: var(--surface-2);
+  font-weight: 600;
 }
 
 /* ---------- raw json disclosure ---------- */

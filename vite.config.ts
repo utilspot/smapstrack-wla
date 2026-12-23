@@ -134,7 +134,7 @@ function escapeHtml(value: string): string {
 }
 
 /**
- * Substitutes %NAME% placeholders in index.html, so the page and the manifest
+ * Substitutes %NAME% placeholders in the HTML pages, so they and the manifest
  * are filled from the same values instead of drifting apart. Runs in dev and
  * build alike.
  */
@@ -246,9 +246,11 @@ const config = readConfig();
 const rawBase = config?.baseUrl?.trim() || undefined;
 const base = resolveBaseUrl(rawBase);
 
-// Standard Vite build, tuned so `dist/` contains exactly four client files
-// plus the generated manifest:
-//   index.html, app.js, app.css, favicon.svg, manifest.json
+// Standard Vite build, tuned so `dist/` contains only fixed-name client
+// files plus the generated manifest:
+//   index.html + app.js (connect form, process list), process.html +
+//   process.js (one process), tree.html + tree.js (with its children),
+//   app-*.js (code they share), app.css, public/*, manifest.json
 export default defineConfig({
   // Prefixes every generated asset URL, in both `vite build` and `vite dev`.
   base,
@@ -284,9 +286,10 @@ export default defineConfig({
     // One stylesheet, not per-chunk CSS.
     cssCodeSplit: false,
     rollupOptions: {
+      input: { index: 'index.html', process: 'process.html', tree: 'tree.html' },
       output: {
         manualChunks: undefined,
-        entryFileNames: 'app.js',
+        entryFileNames: (chunk) => (chunk.name === 'index' ? 'app.js' : '[name].js'),
         chunkFileNames: 'app-[name].js',
         assetFileNames: (info) => {
           if (info.name && info.name.endsWith('.css')) return 'app.css';

@@ -761,13 +761,763 @@ static int connectRespond(const NQJSON* root, NQJSONWriter* writer)
   return responseFinish(writer);
 }
 
+/* -------------------------------------------------------------------- tree */
+
+/* Bounds the command line naming every process, which has to fit one SSH packet. */
+#define SMAPSTRACK_TREE_MAX 2048
+
+/* Every process and its parent, one "<pid>/status:PPid:\t<ppid>" line each. */
+static const char kParentsCommand[] = "cd /proc || exit 2; grep -s '^PPid:' [0-9]*/status; exit 0";
+
+/*
+ * Memory of the processes appended to kTreeCommandHead. One grep per kind of
+ * file rather than one per process, which would be slow on small targets; its
+ * -H prefix, "<pid>/<file>:", tells the processes apart. smaps_rollup is
+ * missing before Linux 4.14, where the per-mapping smaps lines are summed.
+ * "<pid>/fdinfo-ok:" marks processes whose descriptors can be read at all.
+ * GPU drivers without fdinfo accounting are up to kGpuCommand, NVIDIA's to
+ * nvidia-smi, which lists its processes. CPU time is read in one go, right
+ * after the uptime it is measured against; a process name may hold newlines,
+ * hence the pattern. Ticks are 100 a second wherever getconf is missing.
+ */
+/* Through xargs, as the descriptors of a whole host may not fit one command line. */
+#define DRM_COMMAND \
+  "printf '%s\\n' $f | xargs grep -sHE '^drm-(driver|pdev|client-id|memory-|resident-|total-)'; "
+
+static const char kTreeCommandHead[] = "cd /proc || exit 2; pids='";
+static const char kTreeCommandBody[] =
+  "'; r=smaps; [ -e self/smaps_rollup ] && r=smaps_rollup; s=; m=; f=; c=; "
+  "for p in $pids; do s=\"$s $p/status\"; m=\"$m $p/$r\"; f=\"$f $p/fdinfo/*\"; c=\"$c $p/stat\"; "
+  "printf '%s/cmdline:' $p; tr '\\000\\n' '  ' 2>/dev/null < $p/cmdline; echo; "
+  "set -- $p/fdinfo/*; [ -e \"$1\" ] && echo \"$p/fdinfo-ok:\"; done 2>/dev/null; "
+  "echo \"hz:$(getconf CLK_TCK 2>/dev/null || echo 100)\"; u=; read -r u i 2>/dev/null < uptime; echo \"uptime:$u\"; "
+  "grep -sHE '\\) [A-Za-z] -?[0-9]' $c; "
+  "grep -sHE '^(Name|State|PPid|Threads|VmRSS|VmSwap):' $s; "
+  "grep -sHE '^(Pss|Private_Clean|Private_Dirty):' $m; "
+  DRM_COMMAND
+  "grep -sm1 '^KernelPageSize:' self/smaps; ";
+static const char kNvidiaCommand[] =
+  "n=$(timeout 5 nvidia-smi -q -d PIDS 2>/dev/null) && echo '@@nvidia' && echo \"$n\"; "
+  "exit 0";
+
+/*
+ * Memory accounting of GPU drivers from before the kernel had a common one
+ * (drm-* in fdinfo), and of vendor drivers that never adopted it. Every driver
+ * present is found by its files; each prints a layout of its own, which a rule
+ * here turns into one line per process:
+ *
+ *   gpu:<source>:<pid, or "all" for the host>:<amount><unit>:<kind>[:<id>]
+ *
+ * with unit B (bytes), K (kB) or p (pages), and kind s (system RAM), v (video
+ * memory) or b (graphics buffer, <id> telling those shared by processes
+ * apart). Supporting another driver takes a rule and nothing else. The layouts
+ * are those of the drivers' sources. debugfs is for root only, sysfs is not.
+ *
+ * Expects /proc as working directory and in $f the processes' fdinfo files.
+ * The emulation server runs this very string, taken from this file.
+ */
+static const char kGpuCommand[] =
+  "d=/sys/kernel/debug; x=; "
+  /*
+   * ARM Mali Midgard/Bifrost/Valhall. The contexts of a device are listed as
+   * "kctx-<ptr> <pages> <pid>", in newer drivers as "kctx-<ptr> <comm> <pid>
+   * <pages>", and in the oldest without a PID, leaving only the device's sum.
+   */
+  "g=$(cat $d/mali[0-9]*/gpu_memory 2>/dev/null | sed -n "
+  "-e 's/^  kctx-[^ ]*  *\\([0-9][0-9]*\\)  *\\([0-9][0-9]*\\) *$/gpu:mali:\\2:\\1p:s/p' -e t "
+  "-e 's/^  kctx-[^ ]* .* \\([0-9][0-9]*\\)  *\\([0-9][0-9]*\\) *$/gpu:mali:\\1:\\2p:s/p' -e t "
+  "-e 's/^mali[^ ]*  *\\([0-9][0-9]*\\) *$/gpu:mali:all:\\1p:s/p'); "
+  "[ -n \"$g\" ] && echo \"$g\"; "
+  /* The same in sysfs, for bytes; total_gpu_mem includes imported buffers. */
+  "case \"$g\" in *mali:[0-9]*) ;; *) "
+  "for p in /sys/class/misc/mali[0-9]*/device/kprcs/[0-9]*; do "
+  "if [ -r $p/private_gpu_mem ]; then read v < $p/private_gpu_mem; "
+  "elif [ -r $p/total_gpu_mem ]; then read v < $p/total_gpu_mem; x=1; else continue; fi; "
+  "echo \"gpu:mali:${p##*/}:${v}B:s\"; done;; esac 2>/dev/null; "
+  /* Mali-400/450: "  <comm, 25 wide>  <pid>  <bytes>  ...". */
+  "sed -n -e 's/^  .\\{25\\}  \\([0-9][0-9]*\\)  *\\([0-9][0-9]*\\) .*$/gpu:mali-utgard:\\1:\\2B:s/p' "
+  "-e 's/^Mali mem usage: *\\([0-9][0-9]*\\).*$/gpu:mali-utgard:all:\\1B:s/p' "
+  "$d/mali/gpu_memory 2>/dev/null; "
+  /* Qualcomm KGSL: a directory per PID. What is mapped into the process is in its PSS already. */
+  "for p in /sys/class/kgsl/kgsl/proc/[0-9]*; do "
+  "if [ -r $p/gpumem_unmapped ]; then read v < $p/gpumem_unmapped; "
+  "elif [ -r $p/kernel ]; then read v < $p/kernel; else continue; fi; "
+  "echo \"gpu:kgsl:${p##*/}:${v}B:s\"; done 2>/dev/null; "
+  /* NVIDIA Tegra: "<client> <comm> <pid> <size>K" for each heap. */
+  "cat $d/nvmap/*/clients 2>/dev/null | sed -n "
+  "-e 's/^total  *\\([0-9][0-9]*K\\) *$/gpu:nvmap:all:\\1:s/p' -e t "
+  "-e 's/^.* \\([0-9][0-9]*\\)  *\\([0-9][0-9]*K\\) *$/gpu:nvmap:\\1:\\2:s/p'; "
+  /* Vivante galcore: a "VidMem Usage (Process <pid>: <comm>):" table per process, its first row the sum. */
+  "sed -n -e '/^VidMem Usage (Process/{s/^[^0-9]*\\([0-9][0-9]*\\).*$/\\1/;h;}' "
+  "-e '/^All-Types/{s/^All-Types  *\\([0-9][0-9]*\\).*$/\\1/;G;"
+  "s/^\\([0-9]*\\)\\n\\([0-9]*\\)$/gpu:galcore:\\2:\\1B:s/p;}' $d/gc/vidmem 2>/dev/null; "
+  /* PowerVR: a directory per process, "<pid>" or "<pid>_<comm>"; UMA is system RAM, LMA the card's. */
+  "for p in $d/pvr/pid/[0-9]*; do [ -r \"$p/process_stats\" ] || continue; "
+  "n=${p##*/}; n=${n%%_*}; sed -n "
+  "-e \"s/^MemoryUsageAlloc[A-Za-z]*UMA  *\\([0-9][0-9]*\\)$/gpu:pvr:$n:\\1B:s/p\" "
+  "-e \"s/^MemoryUsageAlloc[A-Za-z]*LMA  *\\([0-9][0-9]*\\)$/gpu:pvr:$n:\\1B:v/p\" "
+  "\"$p/process_stats\"; done 2>/dev/null; "
+  "";
+
+/*
+ * Buffers for graphics and media, printed as kGpuCommand does and run after it.
+ */
+static const char kBufferCommand[] =
+  /*
+   * ION, the allocator before Linux 5.11, lists them per heap
+   * as "%16s %16u %16zu": comm, PID and bytes, once for the process they are from.
+   */
+  "i=; for h in $d/ion/heaps/*; do case $h in *_shrink) continue;; esac; [ -r $h ] || continue; i=1; "
+  "sed -n 's/^.\\{16\\}  *\\([0-9][0-9]*\\)  *\\([0-9][0-9]*\\)\\( *[0-9][0-9]*  *[0-9][0-9]*\\)\\{0,1\\} *$/gpu:ion:\\1:\\2B:b/p' $h; "
+  "done 2>/dev/null; [ -n \"$i\" ] && echo 'gpu:ion:all:0B:b'; "
+  /* Its successor, dma-buf heaps, by the descriptors held; fdinfo accounting includes those a GPU uses. */
+  "[ -n \"$i$x\" ] || grep -sqE '^drm-(memory|resident|total)-' $f || "
+  "for h in $(grep -slE '^exp_name:.*(system|cma|reserved|heap)' $f); do z=; n=; "
+  "while read k v; do case $k in size:) z=$v;; ino:) n=$v;; esac; done < $h; "
+  "[ -n \"$n\" ] && echo \"gpu:dmabuf:${h%%/*}:${z}B:b:$n\"; done 2>/dev/null; ";
+
+typedef struct TreeProcess TreeProcess;
+struct TreeProcess {
+  uint64_t pid;
+  uint64_t ppid;
+  const char* name;
+  const char* state;
+  const char* cmdline;
+  uint64_t threads;
+  uint64_t rss;
+  uint64_t swap;
+  uint64_t pss;
+  uint64_t private;
+  uint64_t gpuVram;
+  uint64_t gpuSystem;
+  uint64_t buffers;
+  /* In clock ticks; the start counts from boot. */
+  uint64_t cpuTicks;
+  uint64_t startTicks;
+  bool hasCpu;
+  bool hasRss;
+  bool hasPss;
+  bool fdinfoReadable;
+};
+
+/* One memory region of a DRM client; drivers report one or more of these counters for it. */
+typedef struct DrmRegion DrmRegion;
+struct DrmRegion {
+  const char* name;
+  uint64_t resident;
+  uint64_t memory;
+  uint64_t total;
+  bool hasResident;
+  bool hasMemory;
+};
+
+#define DRM_REGIONS_MAX 16
+
+/* What one file descriptor's fdinfo says about the DRM client behind it. */
+typedef struct DrmClient DrmClient;
+struct DrmClient {
+  TreeProcess* process;
+  const char* fd;
+  const char* driver;
+  const char* device;
+  const char* id;
+  DrmRegion regions[DRM_REGIONS_MAX];
+  size_t regionCount;
+};
+
+typedef struct DrmClientKey DrmClientKey;
+struct DrmClientKey {
+  const char* device;
+  const char* id;
+};
+
+#define GPU_SOURCES_MAX 8
+
+typedef struct TreeSummary TreeSummary;
+struct TreeSummary {
+  TreeProcess* processes;
+  size_t count;
+  DrmClientKey* seen;
+  size_t seenCount;
+  size_t seenCapacity;
+  DrmClient client;
+  uint64_t pageKb;
+  /* Per-process sources found, for "gpu_sources". */
+  const char* sources[GPU_SOURCES_MAX];
+  size_t sourceCount;
+  uint64_t hostKb;
+  uint64_t ticksPerSecond;
+  uint64_t uptimeMs;
+  bool hasHost;
+  bool buffers;
+  bool drm;
+  bool nvidia;
+};
+
+/*
+ * Finds `root` and its descendants in kParentsCommand's output, parents before
+ * children. Returns their number, 0 when `root` is not there, or -1 when out
+ * of memory; the caller frees *result.
+ */
+static int treeCollect(char* text, uint64_t root, TreeProcess** result, bool* truncated)
+{
+  typedef struct Link { uint64_t pid; uint64_t ppid; } Link;
+  Link* links = NULL;
+  size_t linkCount = 0;
+  size_t linkCapacity = 0;
+  bool found = false;
+
+  char* cursor = text;
+  char* line;
+  while ((line = nextLine(&cursor)) != NULL) {
+    char* value = NQStrrchr(line, ':');
+    if (value == NULL)
+      continue;
+    if (linkCount == linkCapacity) {
+      size_t capacity = linkCapacity == 0 ? 256 : linkCapacity * 2;
+      Link* grown = (Link*)NQRealloc(links, capacity * sizeof(*links));
+      if (grown == NULL) {
+        NQFree(links);
+        return -1;
+      }
+      links = grown;
+      linkCapacity = capacity;
+    }
+    links[linkCount].pid = NQSimpleStrtoull(line, NULL, 10);
+    value++;
+    while (*value == ' ' || *value == '\t')
+      value++;
+    links[linkCount].ppid = NQSimpleStrtoull(value, NULL, 10);
+    found = found || links[linkCount].pid == root;
+    linkCount++;
+  }
+
+  if (!found) {
+    NQFree(links);
+    return 0;
+  }
+
+  size_t capacity = linkCount < SMAPSTRACK_TREE_MAX ? linkCount : SMAPSTRACK_TREE_MAX;
+  TreeProcess* processes = (TreeProcess*)NQZeroMalloc(capacity * sizeof(*processes));
+  if (processes == NULL) {
+    NQFree(links);
+    return -1;
+  }
+
+  size_t count = 0;
+  processes[count++].pid = root;
+  for (size_t i = 0; i < count && !*truncated; ++i) {
+    for (size_t j = 0; j < linkCount; ++j) {
+      if (links[j].ppid != processes[i].pid || links[j].pid == root)
+        continue;
+      if (count == capacity) {
+        *truncated = true;
+        break;
+      }
+      processes[count++].pid = links[j].pid;
+    }
+  }
+
+  NQFree(links);
+  *result = processes;
+  return (int)count;
+}
+
+/* The shell command reading the memory of `processes`; NULL when out of memory. */
+static char* treeCommand(const TreeProcess* processes, size_t count)
+{
+  size_t size = sizeof(kTreeCommandHead) + sizeof(kTreeCommandBody) + sizeof(kGpuCommand) + sizeof(kBufferCommand) + sizeof(kNvidiaCommand) + count * 21;
+  char* command = (char*)NQMalloc(size);
+  if (command == NULL)
+    return NULL;
+  size_t len = (size_t)NQSnprintf(command, size, "%s", kTreeCommandHead);
+  for (size_t i = 0; i < count; ++i)
+    len += (size_t)NQSnprintf(command + len, size - len, "%llu ", (unsigned long long)processes[i].pid);
+  NQSnprintf(command + len, size - len, "%s%s%s%s", kTreeCommandBody, kGpuCommand, kBufferCommand, kNvidiaCommand);
+  return command;
+}
+
+static TreeProcess* treeProcess(TreeSummary* summary, uint64_t pid)
+{
+  for (size_t i = 0; i < summary->count; ++i) {
+    if (summary->processes[i].pid == pid)
+      return &summary->processes[i];
+  }
+  return NULL;
+}
+
+/* "1234 KiB", "5 MiB" or plain bytes → kB. */
+static uint64_t parseSizeKb(const char* value)
+{
+  char* unit = NULL;
+  uint64_t n = NQSimpleStrtoull(value, &unit, 10);
+  while (*unit == ' ' || *unit == '\t')
+    unit++;
+  if (*unit == 'K')
+    return n;
+  if (*unit == 'M')
+    return n * 1024;
+  if (*unit == 'G')
+    return n * 1024 * 1024;
+  return n / 1024;
+}
+
+/* True the first time `id` on `device` comes by; memory is counted once however many hold it. */
+static bool treeFirstSeen(TreeSummary* summary, const char* device, const char* id)
+{
+  for (size_t i = 0; i < summary->seenCount; ++i) {
+    if (NQStrcmp(summary->seen[i].id, id) == 0 && NQStrcmp(summary->seen[i].device, device) == 0)
+      return false;
+  }
+  if (summary->seenCount == summary->seenCapacity) {
+    size_t capacity = summary->seenCapacity == 0 ? 64 : summary->seenCapacity * 2;
+    DrmClientKey* grown = (DrmClientKey*)NQRealloc(summary->seen, capacity * sizeof(*grown));
+    if (grown == NULL)
+      return false;
+    summary->seen = grown;
+    summary->seenCapacity = capacity;
+  }
+  summary->seen[summary->seenCount].device = device;
+  summary->seen[summary->seenCount].id = id;
+  summary->seenCount++;
+  return true;
+}
+
+/*
+ * Adds the client collected so far to its process. Descriptors duplicated
+ * within a process or inherited by a child refer to the same client and repeat
+ * its figures, so each client counts once, for the first process holding it.
+ */
+static void drmClientFlush(TreeSummary* summary)
+{
+  DrmClient* client = &summary->client;
+  if (client->process == NULL || client->regionCount == 0)
+    return;
+  summary->drm = true;
+
+  const char* device = client->device != NULL ? client->device : client->driver != NULL ? client->driver : "";
+  if (client->id != NULL && !treeFirstSeen(summary, device, client->id))
+    return;
+
+  for (size_t i = 0; i < client->regionCount; ++i) {
+    const DrmRegion* region = &client->regions[i];
+    uint64_t kb = region->hasResident ? region->resident : region->hasMemory ? region->memory : region->total;
+    /* The card's own memory is "vram" (amdgpu, xe) or "local" (i915); the rest is system RAM. */
+    if (NQCStrStartsWith(region->name, "vram") || NQCStrStartsWith(region->name, "local"))
+      client->process->gpuVram += kb;
+    else
+      client->process->gpuSystem += kb;
+  }
+}
+
+static DrmRegion* drmRegion(DrmClient* client, const char* name)
+{
+  for (size_t i = 0; i < client->regionCount; ++i) {
+    if (NQStrcmp(client->regions[i].name, name) == 0)
+      return &client->regions[i];
+  }
+  if (client->regionCount == DRM_REGIONS_MAX)
+    return NULL;
+  DrmRegion* region = &client->regions[client->regionCount++];
+  region->name = name;
+  return region;
+}
+
+static void drmLine(TreeSummary* summary, TreeProcess* process, const char* fd, const char* key, const char* value)
+{
+  DrmClient* client = &summary->client;
+  if (client->process != process || client->fd == NULL || NQStrcmp(client->fd, fd) != 0) {
+    drmClientFlush(summary);
+    NQMemset(client, 0, sizeof(*client));
+    client->process = process;
+    client->fd = fd;
+  }
+
+  DrmRegion* region;
+  if (NQStrcmp(key, "drm-driver") == 0) {
+    client->driver = value;
+  } else if (NQStrcmp(key, "drm-pdev") == 0) {
+    client->device = value;
+  } else if (NQStrcmp(key, "drm-client-id") == 0) {
+    client->id = value;
+  } else if (NQCStrStartsWith(key, "drm-resident-")) {
+    if ((region = drmRegion(client, key + sizeof("drm-resident-") - 1)) != NULL) {
+      region->resident = parseSizeKb(value);
+      region->hasResident = true;
+    }
+  } else if (NQCStrStartsWith(key, "drm-memory-")) {
+    if ((region = drmRegion(client, key + sizeof("drm-memory-") - 1)) != NULL) {
+      region->memory = parseSizeKb(value);
+      region->hasMemory = true;
+    }
+  } else if (NQCStrStartsWith(key, "drm-total-")) {
+    if ((region = drmRegion(client, key + sizeof("drm-total-") - 1)) != NULL)
+      region->total = parseSizeKb(value);
+  }
+}
+
+/* Cuts `text` at its next ':' and returns what follows, NULL when there is none. */
+static char* nextField(char* text)
+{
+  char* colon = text != NULL ? NQStrchr(text, ':') : NULL;
+  if (colon == NULL)
+    return NULL;
+  *colon = '\0';
+  return colon + 1;
+}
+
+/* What follows "gpu:" in a line of kGpuCommand's: <source>:<pid|all>:<amount><unit>:<kind>[:<id>]. */
+static void gpuLine(TreeSummary* summary, char* source)
+{
+  char* owner = nextField(source);
+  char* amount = nextField(owner);
+  char* kind = nextField(amount);
+  char* id = nextField(kind);
+  if (kind == NULL)
+    return;
+
+  char* unit = NULL;
+  uint64_t kb = NQSimpleStrtoull(amount, &unit, 10);
+  if (unit == amount)
+    return;
+  if (*unit == 'p')
+    kb *= summary->pageKb;
+  else if (*unit == 'B')
+    kb /= 1024;
+
+  bool host = NQStrcmp(owner, "all") == 0;
+  bool buffer = kind[0] == 'b';
+  if (buffer) {
+    summary->buffers = true;
+  } else if (host) {
+    summary->hostKb += kb;
+    summary->hasHost = true;
+  } else {
+    size_t i = 0;
+    while (i < summary->sourceCount && NQStrcmp(summary->sources[i], source) != 0)
+      i++;
+    if (i == summary->sourceCount && i < GPU_SOURCES_MAX)
+      summary->sources[summary->sourceCount++] = source;
+  }
+  if (host)
+    return;
+
+  uint64_t pid = NQSimpleStrtoull(owner, NULL, 10);
+  /* Kernel drivers' own buffers are listed under PID 1, which did not allocate them. */
+  TreeProcess* process = buffer && pid <= 1 ? NULL : treeProcess(summary, pid);
+  if (process == NULL || (id != NULL && !treeFirstSeen(summary, source, id)))
+    return;
+  if (buffer)
+    process->buffers += kb;
+  else if (kind[0] == 'v')
+    process->gpuVram += kb;
+  else
+    process->gpuSystem += kb;
+}
+
+static void treeProcessLine(TreeProcess* process, const char* key, const char* value)
+{
+  uint64_t count;
+  if (NQStrcmp(key, "Name") == 0) {
+    process->name = value;
+  } else if (NQStrcmp(key, "State") == 0) {
+    process->state = value;
+  } else if (NQStrcmp(key, "PPid") == 0) {
+    process->ppid = NQSimpleStrtoull(value, NULL, 10);
+  } else if (NQStrcmp(key, "Threads") == 0) {
+    process->threads = NQSimpleStrtoull(value, NULL, 10);
+  } else if (!parseCount(value, &count)) {
+    return;
+  } else if (NQStrcmp(key, "VmRSS") == 0) {
+    process->rss = count;
+    process->hasRss = true;
+  } else if (NQStrcmp(key, "VmSwap") == 0) {
+    process->swap = count;
+  } else if (NQStrcmp(key, "Pss") == 0) {
+    process->pss += count;
+    process->hasPss = true;
+  } else if (NQStrcmp(key, "Private_Clean") == 0 || NQStrcmp(key, "Private_Dirty") == 0) {
+    process->private += count;
+  }
+}
+
+/* The numbers of a /proc line, separated by spaces, into `fields`; returns how many there were. */
+static size_t parseNumbers(const char* text, uint64_t* fields, size_t capacity)
+{
+  size_t count = 0;
+  while (count < capacity) {
+    while (*text == ' ')
+      text++;
+    /* A few fields are signed; none of those is used. */
+    if (*text == '-')
+      text++;
+    char* end = NULL;
+    fields[count] = NQSimpleStrtoull(text, &end, 10);
+    if (end == text)
+      break;
+    count++;
+    text = end;
+  }
+  return count;
+}
+
+/* /proc/<pid>/stat: "pid (name) state ppid …", where the name may hold anything. */
+static void treeStatLine(TreeProcess* process, const char* line)
+{
+  const char* p = NQStrrchr(line, ')');
+  if (p == NULL || p[1] != ' ' || p[2] == '\0')
+    return;
+  /* From field 4, ppid: utime is field 14, stime 15 and starttime 22. */
+  uint64_t fields[19];
+  if (parseNumbers(p + 3, fields, 19) < 19)
+    return;
+  process->cpuTicks = fields[10] + fields[11];
+  process->startTicks = fields[18];
+  process->hasCpu = true;
+}
+
+/* "9802.55" seconds in ms; 0 when unreadable. */
+static uint64_t parseUptimeMs(const char* value)
+{
+  char* end = NULL;
+  uint64_t ms = NQSimpleStrtoull(value, &end, 10) * 1000;
+  if (end != value && *end == '.') {
+    uint64_t scale = 100;
+    for (const char* p = end + 1; *p >= '0' && *p <= '9' && scale > 0; ++p, scale /= 10)
+      ms += (uint64_t)(*p - '0') * scale;
+  }
+  return ms;
+}
+
+/*
+ * Reads what the commands above print into the summary's processes.
+ */
+static void treeParse(TreeSummary* summary, char* text)
+{
+  TreeProcess* current = NULL;
+  summary->pageKb = 4;
+  summary->ticksPerSecond = 100;
+
+  char* cursor = text;
+  char* line;
+  char* key;
+  char* value;
+  while ((line = nextLine(&cursor)) != NULL) {
+    if (NQStrcmp(line, "@@nvidia") == 0) {
+      summary->nvidia = true;
+      current = NULL;
+      continue;
+    }
+    if (summary->nvidia) {
+      /* "    Process ID    : 1234", later "    Used GPU Memory    : 45 MiB". */
+      while (*line == ' ' || *line == '\t')
+        line++;
+      if (!splitField(line, &key, &value))
+        continue;
+      trimRight(key);
+      if (NQStrcmp(key, "Process ID") == 0)
+        current = treeProcess(summary, NQSimpleStrtoull(value, NULL, 10));
+      else if (NQStrcmp(key, "Used GPU Memory") == 0 && current != NULL)
+        current->gpuVram += parseSizeKb(value);
+      continue;
+    }
+
+    if (NQCStrStartsWith(line, "gpu:")) {
+      gpuLine(summary, line + 4);
+      continue;
+    }
+
+    /* "<file>:<rest>", where <file> is <pid>/<name> for most. */
+    char* rest;
+    if (!splitField(line, &line, &rest))
+      continue;
+    if (NQStrcmp(line, "KernelPageSize") == 0) {
+      uint64_t kb;
+      if (parseCount(rest, &kb) && kb > 0)
+        summary->pageKb = kb;
+      continue;
+    }
+    if (NQStrcmp(line, "hz") == 0) {
+      uint64_t hz;
+      if (parseCount(rest, &hz) && hz > 0)
+        summary->ticksPerSecond = hz;
+      continue;
+    }
+    if (NQStrcmp(line, "uptime") == 0) {
+      summary->uptimeMs = parseUptimeMs(rest);
+      continue;
+    }
+    char* file = NULL;
+    uint64_t pid = NQSimpleStrtoull(line, &file, 10);
+    if (file == line || *file != '/')
+      continue;
+    file++;
+    if (current == NULL || current->pid != pid)
+      current = treeProcess(summary, pid);
+    if (current == NULL)
+      continue;
+
+    if (NQStrcmp(file, "cmdline") == 0) {
+      trimRight(rest);
+      current->cmdline = rest;
+    } else if (NQStrcmp(file, "fdinfo-ok") == 0) {
+      current->fdinfoReadable = true;
+    } else if (NQStrcmp(file, "stat") == 0) {
+      treeStatLine(current, rest);
+    } else if (splitField(rest, &key, &value)) {
+      if (NQCStrStartsWith(file, "fdinfo/"))
+        drmLine(summary, current, file, key, value);
+      else
+        treeProcessLine(current, key, value);
+    }
+  }
+  drmClientFlush(summary);
+}
+
+/* Where per-process GPU figures came from, as an array named `key`. */
+static void gpuSourcesWrite(NQJSONWriter* writer, const char* key, const TreeSummary* summary)
+{
+  NQJSONWriter_writeKeyArrayBegin(writer, key);
+  if (summary->drm)
+    NQJSONWriter_writeString(writer, "drm");
+  for (size_t i = 0; i < summary->sourceCount; ++i)
+    NQJSONWriter_writeString(writer, summary->sources[i]);
+  if (summary->nvidia)
+    NQJSONWriter_writeString(writer, "nvidia-smi");
+  NQJSONWriter_writeArrayEnd(writer);
+}
+
+static int treeWrite(char* text, uint64_t root, TreeProcess* processes, size_t count, bool truncated, NQTimeMs started, NQJSONWriter* writer)
+{
+  TreeSummary summary;
+  NQMemset(&summary, 0, sizeof(summary));
+  summary.processes = processes;
+  summary.count = count;
+
+  NQJSONWriter_writeObjectBegin(writer);
+  NQJSONWriter_writeKeyUint64(writer, "pid", root);
+  NQJSONWriter_writeKeyInt64(writer, "time", started);
+  treeParse(&summary, text);
+
+  NQJSONWriter_writeKeyInt64(writer, "elapsed_ms", NQGetTimeMs() - started);
+  if (summary.uptimeMs > 0)
+    NQJSONWriter_writeKeyUint64(writer, "uptime_ms", summary.uptimeMs);
+  NQJSONWriter_writeKeyBool(writer, "truncated", truncated);
+  gpuSourcesWrite(writer, "gpu_sources", &summary);
+  if (summary.hasHost)
+    NQJSONWriter_writeKeyUint64(writer, "gpu_host_kb", summary.hostKb);
+
+  NQJSONWriter_writeKeyArrayBegin(writer, "processes");
+  for (size_t i = 0; i < count; ++i) {
+    const TreeProcess* process = &processes[i];
+    /* Gone before its status could be read. */
+    if (process->name == NULL)
+      continue;
+    NQJSONWriter_writeObjectBegin(writer);
+    NQJSONWriter_writeKeyUint64(writer, "pid", process->pid);
+    NQJSONWriter_writeKeyUint64(writer, "ppid", process->ppid);
+    NQJSONWriter_writeKeyString(writer, "name", process->name);
+    if (process->state != NULL)
+      NQJSONWriter_writeKeyString(writer, "state", process->state);
+    NQJSONWriter_writeKeyUint64(writer, "threads", process->threads);
+    if (process->hasCpu) {
+      NQJSONWriter_writeKeyUint64(writer, "cpu_ms", process->cpuTicks * 1000 / summary.ticksPerSecond);
+      NQJSONWriter_writeKeyUint64(writer, "start_ms", process->startTicks * 1000 / summary.ticksPerSecond);
+    }
+    if (process->hasRss) {
+      NQJSONWriter_writeKeyUint64(writer, "rss_kb", process->rss);
+      NQJSONWriter_writeKeyUint64(writer, "swap_kb", process->swap);
+    }
+    if (process->hasPss) {
+      NQJSONWriter_writeKeyUint64(writer, "pss_kb", process->pss);
+      NQJSONWriter_writeKeyUint64(writer, "private_kb", process->private);
+    }
+    if (summary.nvidia || summary.sourceCount > 0 || process->fdinfoReadable) {
+      NQJSONWriter_writeKeyUint64(writer, "gpu_vram_kb", process->gpuVram);
+      NQJSONWriter_writeKeyUint64(writer, "gpu_system_kb", process->gpuSystem);
+    }
+    if (summary.buffers)
+      NQJSONWriter_writeKeyUint64(writer, "buffers_kb", process->buffers);
+    NQJSONWriter_writeKeyString(writer, "cmdline", process->cmdline != NULL ? process->cmdline : "");
+    NQJSONWriter_writeObjectEnd(writer);
+  }
+  NQJSONWriter_writeArrayEnd(writer);
+  NQJSONWriter_writeObjectEnd(writer);
+
+  NQFree(summary.seen);
+  return responseFinish(writer);
+}
+
+/* tree: memory of a process and all its descendants; one command finds them, a second reads them. */
+static int treeRespond(const NQJSON* root, NQJSONWriter* writer)
+{
+  const char* id = optionalString(root, "session");
+  if (id == NULL || id[0] == '\0')
+    return responseJsonError(writer, NQ_HTTP_BAD_REQUEST, "\"session\" is required");
+  int64_t pid = 0;
+  if (!NQJSON_objectGetInt64(root, "pid", &pid) || pid < 1 || pid > NQ_INT32_MAX)
+    return responseJsonError(writer, NQ_HTTP_BAD_REQUEST, "\"pid\" must be a positive integer");
+
+  SshSession* session = sessionAcquire(id);
+  if (session == NULL)
+    return responseJsonError(writer, NQ_HTTP_NOT_FOUND, "SSH session expired or not found, connect again");
+
+  NQTimeMs started = NQGetTimeMs();
+  char error[512];
+  ExecResult parents;
+  ExecResult memory;
+  execResultInit(&parents);
+  execResultInit(&memory);
+  TreeProcess* processes = NULL;
+  char* command = NULL;
+  bool truncated = false;
+  int count = 0;
+
+  NQMutex_lock(&session->lock);
+  bool ok = sshExec(session, kParentsCommand, &parents, error, sizeof(error));
+  if (ok && parents.exitStatus == 0) {
+    count = treeCollect((char*)NQByteBuffer_data(&parents.out), (uint64_t)pid, &processes, &truncated);
+    if (count > 0 && (command = treeCommand(processes, (size_t)count)) != NULL)
+      ok = sshExec(session, command, &memory, error, sizeof(error));
+  }
+  NQMutex_unlock(&session->lock);
+
+  int status;
+  if (!ok) {
+    /* A transport failure leaves the session unusable; let the client reconnect. */
+    sessionClose(session);
+    status = responseJsonError(writer, NQ_HTTP_BAD_GATEWAY, error);
+  } else if (parents.exitStatus != 0) {
+    execFailureMessage(&parents, error, sizeof(error));
+    status = responseJsonError(writer, NQ_HTTP_PRECONDITION_FAILED, error);
+  } else if (count == 0) {
+    NQSnprintf(error, sizeof(error), "Process %lld is not running", (long long)pid);
+    status = responseJsonError(writer, NQ_HTTP_PRECONDITION_FAILED, error);
+  } else if (command == NULL) {
+    status = responseJsonError(writer, NQ_HTTP_INTERNAL_SERVER_ERROR, "Out of memory");
+  } else if (memory.exitStatus != 0) {
+    execFailureMessage(&memory, error, sizeof(error));
+    status = responseJsonError(writer, NQ_HTTP_PRECONDITION_FAILED, error);
+  } else {
+    status = treeWrite((char*)NQByteBuffer_data(&memory.out), (uint64_t)pid, processes, (size_t)count, truncated, started, writer);
+  }
+
+  NQFree(command);
+  NQFree(processes);
+  execResultFinalize(&memory);
+  execResultFinalize(&parents);
+  sessionRelease(session);
+  return status;
+}
+
 /* --------------------------------------------------------------- processes */
 
 /*
  * POSIX sh, so busybox targets work too. Prints the user table, then one
  * record per process: "@<pid>", its status file, and "#<cmdline>" with the
  * NUL separators turned into spaces. Processes that exit mid-walk just leave
- * an empty record behind, which the parser skips.
+ * an empty record behind, which the parser skips. After "@@gpu" and all PIDs
+ * comes their GPU memory; see kGpuCommand.
  */
 static const char kProcessesCommand[] =
   "echo '@@passwd'; (getent passwd || cat /etc/passwd) 2>/dev/null; "
@@ -775,7 +1525,10 @@ static const char kProcessesCommand[] =
   "for p in [0-9]*; do "
   "echo \"@$p\"; cat \"$p/status\" 2>/dev/null; "
   "printf '#'; tr '\\000' ' ' < \"$p/cmdline\" 2>/dev/null; echo; "
-  "done";
+  "done; "
+  "echo '@@gpu' [0-9]*; f='[0-9]*/fdinfo/*'; "
+  "grep -sm1 '^KernelPageSize:' self/smaps; "
+  DRM_COMMAND;
 
 typedef struct UserEntry UserEntry;
 struct UserEntry {
@@ -836,6 +1589,62 @@ static void processWrite(NQJSONWriter* writer, const ProcessInfo* proc, const Us
   NQJSONWriter_writeObjectEnd(writer);
 }
 
+/* The whole command behind "processes"; NULL when out of memory. */
+static char* processesCommand(void)
+{
+  size_t size = sizeof(kProcessesCommand) + sizeof(kGpuCommand) + sizeof(kNvidiaCommand);
+  char* command = (char*)NQMalloc(size);
+  if (command != NULL)
+    NQSnprintf(command, size, "%s%s%s", kProcessesCommand, kGpuCommand, kNvidiaCommand);
+  return command;
+}
+
+/* "gpu": its sources and the processes using it. `pids` is the list after "@@gpu", `text` what follows it. */
+static void processesGpuWrite(char* pids, char* text, NQJSONWriter* writer)
+{
+  size_t capacity = 1;
+  for (const char* p = pids; *p != '\0'; ++p)
+    capacity += *p == ' ';
+
+  TreeSummary summary;
+  NQMemset(&summary, 0, sizeof(summary));
+  summary.processes = (TreeProcess*)NQZeroMalloc(capacity * sizeof(*summary.processes));
+  if (summary.processes == NULL)
+    return;
+  while (summary.count < capacity) {
+    char* end = NULL;
+    while (*pids == ' ')
+      pids++;
+    uint64_t pid = NQSimpleStrtoull(pids, &end, 10);
+    if (end == pids)
+      break;
+    summary.processes[summary.count++].pid = pid;
+    pids = end;
+  }
+
+  NQJSONWriter_writeKeyObjectBegin(writer, "gpu");
+  treeParse(&summary, text);
+  gpuSourcesWrite(writer, "sources", &summary);
+  if (summary.hasHost)
+    NQJSONWriter_writeKeyUint64(writer, "host_kb", summary.hostKb);
+  NQJSONWriter_writeKeyArrayBegin(writer, "processes");
+  for (size_t i = 0; i < summary.count; ++i) {
+    const TreeProcess* process = &summary.processes[i];
+    if (process->gpuVram == 0 && process->gpuSystem == 0)
+      continue;
+    NQJSONWriter_writeObjectBegin(writer);
+    NQJSONWriter_writeKeyUint64(writer, "pid", process->pid);
+    NQJSONWriter_writeKeyUint64(writer, "vram_kb", process->gpuVram);
+    NQJSONWriter_writeKeyUint64(writer, "system_kb", process->gpuSystem);
+    NQJSONWriter_writeObjectEnd(writer);
+  }
+  NQJSONWriter_writeArrayEnd(writer);
+  NQJSONWriter_writeObjectEnd(writer);
+
+  NQFree(summary.seen);
+  NQFree(summary.processes);
+}
+
 static int processesWrite(char* text, NQJSONWriter* writer)
 {
   UserEntry* users = NULL;
@@ -878,8 +1687,13 @@ static int processesWrite(char* text, NQJSONWriter* writer)
   ProcessInfo proc;
   NQMemset(&proc, 0, sizeof(proc));
   bool open = false;
+  char* gpuPids = NULL;
 
   for (; line != NULL; line = nextLine(&cursor)) {
+    if (NQCStrStartsWith(line, "@@gpu")) {
+      gpuPids = line + sizeof("@@gpu") - 1;
+      break;
+    }
     if (line[0] == '@') {
       if (open)
         processWrite(writer, &proc, users, userCount);
@@ -923,6 +1737,8 @@ static int processesWrite(char* text, NQJSONWriter* writer)
     processWrite(writer, &proc, users, userCount);
 
   NQJSONWriter_writeArrayEnd(writer);
+  if (gpuPids != NULL)
+    processesGpuWrite(gpuPids, cursor, writer);
   NQJSONWriter_writeObjectEnd(writer);
 
   NQFree(users);
@@ -1213,11 +2029,11 @@ static int sessionCommandRespond(const NQJSON* root, ApiMethod method, NQJSONWri
     return responseJsonError(writer, NQ_HTTP_BAD_REQUEST, "\"session\" is required");
 
   int64_t pid = 0;
-  char command[512];
+  char sampleCommand[512];
   if (method == API_SAMPLE) {
     if (!NQJSON_objectGetInt64(root, "pid", &pid) || pid < 1 || pid > NQ_INT32_MAX)
       return responseJsonError(writer, NQ_HTTP_BAD_REQUEST, "\"pid\" must be a positive integer");
-    NQSnprintf(command, sizeof(command),
+    NQSnprintf(sampleCommand, sizeof(sampleCommand),
                "p=/proc/%lld; "
                "[ -d $p ] || { echo 'Process %lld is not running' >&2; exit 3; }; "
                "echo '@@status'; cat $p/status || exit 4; "
@@ -1230,14 +2046,21 @@ static int sessionCommandRespond(const NQJSON* root, ApiMethod method, NQJSONWri
   if (session == NULL)
     return responseJsonError(writer, NQ_HTTP_NOT_FOUND, "SSH session expired or not found, connect again");
 
+  char* listCommand = NULL;
+  if (method == API_PROCESSES && (listCommand = processesCommand()) == NULL) {
+    sessionRelease(session);
+    return responseJsonError(writer, NQ_HTTP_INTERNAL_SERVER_ERROR, "Out of memory");
+  }
+
   NQTimeMs started = NQGetTimeMs();
   char error[512];
   ExecResult result;
   execResultInit(&result);
 
   NQMutex_lock(&session->lock);
-  bool ok = sshExec(session, method == API_SAMPLE ? command : kProcessesCommand, &result, error, sizeof(error));
+  bool ok = sshExec(session, method == API_SAMPLE ? sampleCommand : listCommand, &result, error, sizeof(error));
   NQMutex_unlock(&session->lock);
+  NQFree(listCommand);
 
   int status;
   if (!ok) {
@@ -1279,7 +2102,7 @@ static int disconnectRespond(const NQJSON* root, NQJSONWriter* writer)
 
 /*
  * The endpoint: one POST to SMAPSTRACK_API_URL whose body names the "method"
- * — connect, processes, sample or disconnect — next to its arguments.
+ * — connect, processes, sample, tree or disconnect — next to its arguments.
  */
 static int requestApiHandler(NQWebRequest* request, NQWebResponse* response)
 {
@@ -1306,6 +2129,8 @@ static int requestApiHandler(NQWebRequest* request, NQWebResponse* response)
     status = sessionCommandRespond(root, API_PROCESSES, &writer);
   else if (NQStrcmp(method, "sample") == 0)
     status = sessionCommandRespond(root, API_SAMPLE, &writer);
+  else if (NQStrcmp(method, "tree") == 0)
+    status = treeRespond(root, &writer);
   else if (NQStrcmp(method, "disconnect") == 0)
     status = disconnectRespond(root, &writer);
   else
